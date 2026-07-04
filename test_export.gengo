@@ -38,6 +38,66 @@ pass := func(msg string) {
     std.io.println("PASS: ", msg)
 }
 
+func make_compact_telegram() mbus.Telegram {
+    body := mbus.TelegramBody.compact_data(mbus.CompactDataTelegram{
+        format_signature: 17,
+        full_frame_crc: 4660,
+        compact_data: "AABBCC",
+    })
+    return mbus.Telegram{
+        kind: mbus.ApplicationKind.compact_data,
+        body: body,
+        diagnostics: [],
+    }
+}
+
+func make_format_telegram() mbus.Telegram {
+    rec := mbus.DataRecord{
+        raw: "0c13",
+        dif: mbus.DataInformation{
+            raw: "0c",
+            data_encoding: mbus.DataEncoding.bcd,
+            data_length: 4,
+            function: mbus.FunctionType.instantaneous,
+            storage_number: 0,
+            tariff: 0,
+            subunit: 0,
+            extension_bytes: "",
+        },
+        vif: mbus.ValueInformation{
+            raw: "13",
+            unit: mbus.Unit{ name: "volume", symbol: "m^3" },
+            vif_kind: "volume",
+            multiplier: 0,
+            extension_bytes: "",
+            custom_vif: null,
+            enhancement: "",
+        },
+        value: mbus.DecodedValue{
+            raw: "",
+            value: "",
+            val_type: mbus.ValueType.none,
+            unit: mbus.Unit{ name: "volume", symbol: "m^3" },
+            scaled: false,
+        },
+        function: mbus.FunctionType.instantaneous,
+        storage_number: 0,
+        tariff: 0,
+        subunit: 0,
+        more_records_follow: false,
+        diagnostics: [],
+    }
+    body := mbus.TelegramBody.format_data(mbus.FormatDataTelegram{
+        format_signature: 66,
+        descriptors: [rec],
+    })
+    return mbus.Telegram{
+        kind: mbus.ApplicationKind.format_data,
+        body: body,
+        diagnostics: [],
+    }
+}
+
 // Test 1: Variable data to JSON
 LONG_HEX := "683D3D68080B7221000000B05C021B120000000C784904006402750A0001FD711E2F2F0A6620020AFB1A310502FD971D00002F2F2F2F2F2F2F2F2F2F2F2F2F2F2FDD16"
 
@@ -181,6 +241,38 @@ do_json_valid := func() bool {
     return true
 }
 if not do_json_valid() { all_ok = false }
+
+// Test 9: Compact data to JSON/map
+do_compact_export := func() bool {
+    t := make_compact_telegram()
+    json_str := mbus.telegram_to_json(t)
+    if not assert_true(str_contains(json_str, "\"kind\": \"compact_data\""), "compact kind in json") { return false }
+    if not assert_true(str_contains(json_str, "\"compact_data\": \"AABBCC\""), "compact payload in json") { return false }
+
+    m := mbus.telegram_to_map(t)
+    if not assert_true(m["kind"] == "compact_data", "compact map kind") { return false }
+    if not assert_true(m["compact_data"] == "AABBCC", "compact map payload") { return false }
+
+    pass("compact data export")
+    return true
+}
+if not do_compact_export() { all_ok = false }
+
+// Test 10: Format data to JSON/map
+do_format_export := func() bool {
+    t := make_format_telegram()
+    json_str := mbus.telegram_to_json(t)
+    if not assert_true(str_contains(json_str, "\"kind\": \"format_data\""), "format kind in json") { return false }
+    if not assert_true(str_contains(json_str, "\"vif_kind\": \"volume\""), "format descriptor in json") { return false }
+
+    m := mbus.telegram_to_map(t)
+    if not assert_true(m["kind"] == "format_data", "format map kind") { return false }
+    if not assert_true(m["descriptors.0.vif_kind"] == "volume", "format map descriptor") { return false }
+
+    pass("format data export")
+    return true
+}
+if not do_format_export() { all_ok = false }
 
 if all_ok {
     std.io.println("All export tests passed!")

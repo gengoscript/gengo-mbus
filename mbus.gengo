@@ -1406,20 +1406,25 @@ pub func decode_record(data string, offset int, lsb_order bool) (DataRecord, int
     if vif_info.vif_kind == "date" and decoded_val.val_type != ValueType.date {
         date_val := decode_date(bytes_slice(data, value_offset, value_consumed))
         if date_val != null {
-            decoded_val = DecodedValue{ raw: decoded_val.raw, value: date_val, val_type: ValueType.date, unit: decoded_val.unit, scaled: false }
+            decoded_val.value = date_val
+            decoded_val.val_type = ValueType.date
+            decoded_val.scaled = false
         }
     }
     if vif_info.vif_kind == "datetime" and decoded_val.val_type != ValueType.datetime {
         dt_val := decode_datetime(bytes_slice(data, value_offset, value_consumed))
         if dt_val != null {
-            decoded_val = DecodedValue{ raw: decoded_val.raw, value: dt_val, val_type: ValueType.datetime, unit: decoded_val.unit, scaled: false }
+            decoded_val.value = dt_val
+            decoded_val.val_type = ValueType.datetime
+            decoded_val.scaled = false
         }
     }
 
     // Apply VIF multiplier for numeric values
     if vif_info.multiplier != 0 and decoded_val.val_type != ValueType.none and decoded_val.val_type != ValueType.date and decoded_val.val_type != ValueType.datetime and decoded_val.val_type != ValueType.string and decoded_val.val_type != ValueType.unknown {
         applied := apply_decimal_shift(decoded_val.value, vif_info.multiplier)
-        decoded_val = DecodedValue{ raw: decoded_val.raw, value: applied, val_type: decoded_val.val_type, unit: decoded_val.unit, scaled: true }
+        decoded_val.value = applied
+        decoded_val.scaled = true
     }
 
     total_consumed := dif_consumed + vif_consumed + value_consumed
@@ -2168,6 +2173,27 @@ func fixed_data_to_json(fd FixedDataTelegram) string {
     return json_obj(pairs)
 }
 
+func compact_data_to_json(cd CompactDataTelegram) string {
+    pairs := [
+        json_kv("format_signature", json_i(cd.format_signature)),
+        json_kv("full_frame_crc", json_i(cd.full_frame_crc)),
+        json_kv("compact_data", json_s(cd.compact_data)),
+    ]
+    return json_obj(pairs)
+}
+
+func format_data_to_json(fd FormatDataTelegram) string {
+    desc_items := []
+    for rec in fd.descriptors {
+        desc_items = std.core.append(desc_items, record_to_json(rec))
+    }
+    pairs := [
+        json_kv("format_signature", json_i(fd.format_signature)),
+        json_kv("descriptors", json_arr(desc_items)),
+    ]
+    return json_obj(pairs)
+}
+
 pub func telegram_to_json(t Telegram) string {
     kind_str := application_kind_str(t.kind)
     body_json := "null"
@@ -2175,6 +2201,8 @@ pub func telegram_to_json(t Telegram) string {
         switch t.body {
             case .variable_data as vd { body_json = variable_data_to_json(vd) }
             case .fixed_data as fd { body_json = fixed_data_to_json(fd) }
+            case .compact_data as cd { body_json = compact_data_to_json(cd) }
+            case .format_data as fd { body_json = format_data_to_json(fd) }
             default { }
         }
     }
@@ -2276,6 +2304,23 @@ pub func telegram_to_map(t Telegram) map[string]string {
                 }
                 if fd.undecoded_data != "" {
                     result["undecoded_data"] = fd.undecoded_data
+                }
+            }
+            case .compact_data as cd {
+                result["format_signature"] = std.conv.to_string(cd.format_signature)
+                result["full_frame_crc"] = std.conv.to_string(cd.full_frame_crc)
+                result["compact_data"] = cd.compact_data
+            }
+            case .format_data as fd {
+                result["format_signature"] = std.conv.to_string(fd.format_signature)
+                for i := 0; i < std.core.len(fd.descriptors); i++ {
+                    rec := fd.descriptors[i]
+                    prefix := "descriptors." + std.conv.to_string(i)
+                    result = map_set(result, prefix, "vif_kind", rec.vif.vif_kind)
+                    result = map_set(result, prefix, "unit_name", rec.vif.unit.name)
+                    result = map_set(result, prefix, "unit_symbol", rec.vif.unit.symbol)
+                    result = map_set(result, prefix, "function", function_type_str(rec.function))
+                    result = map_set(result, prefix, "storage_number", std.conv.to_string(rec.storage_number))
                 }
             }
             default { }
