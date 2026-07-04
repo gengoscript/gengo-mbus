@@ -1,0 +1,86 @@
+std := import("std")
+mbus := import("./mbus")
+
+// CRC-16 test frame (CI=0x72, variable data, 12-byte header + filler)
+// Built with pyMeterBus CRC-16 logic:
+// Frame: 68 10 10 68 08 0B 72 00*12 2F 76 EE 16
+CRC16_HEX := "68101068080b720000000000000000000000002f76ee16"
+
+all_ok := true
+
+assert_true := func(v bool, msg string) bool {
+    if not v {
+        std.io.eprintln("FAIL: ", msg)
+        return false
+    }
+    return true
+}
+
+fail := func(msg string) bool {
+    std.io.eprintln("FAIL: ", msg)
+    return false
+}
+
+pass := func(msg string) {
+    std.io.println("PASS: ", msg)
+}
+
+// Test 1: Frame decode with CRC-16
+do_crc16_frame := func() bool {
+    f := mbus.decode_frame(CRC16_HEX)
+    if f.kind != mbus.FrameKind.long { return fail("expected long frame, got " + std.conv.to_string(f.kind)) }
+    if f.checksum_valid == null { return fail("checksum_valid should not be null") }
+    if not f.checksum_valid { return fail("CRC-16 should be valid") }
+    if f.checksum == null { return fail("checksum should not be null") }
+    // CRC value should be 0xEE76 (stored as int, little-endian)
+    if f.checksum != 0xEE76 { return fail("CRC value mismatch: expected 0xEE76, got " + std.conv.to_string(f.checksum)) }
+    pass("CRC-16 frame decode")
+    return true
+}
+if not do_crc16_frame() { all_ok = false }
+
+// Test 2: Telegram decode from CRC-16 frame
+do_crc16_telegram := func() bool {
+    result := mbus.decode(CRC16_HEX)
+    if not result.ok {
+        for d in result.diagnostics {
+            std.io.eprintln("  diag: ", d.code, ": ", d.msg)
+        }
+        return fail("decode should succeed")
+    }
+    if result.telegram == null { return fail("telegram should not be null") }
+    if result.telegram.kind != mbus.ApplicationKind.variable_data { return fail("expected variable_data") }
+    pass("CRC-16 telegram decode")
+    return true
+}
+if not do_crc16_telegram() { all_ok = false }
+
+// Test 3: Checksum frame still works
+do_checksum_frame := func() bool {
+    LONG_HEX := "683D3D68080B7221000000B05C021B120000000C784904006402750A0001FD711E2F2F0A6620020AFB1A310502FD971D00002F2F2F2F2F2F2F2F2F2F2F2F2F2F2FDD16"
+    f := mbus.decode_frame(LONG_HEX)
+    if f.kind != mbus.FrameKind.long { return fail("expected long frame") }
+    if f.checksum_valid == null { return fail("checksum_valid should not be null") }
+    if not f.checksum_valid { return fail("checksum should be valid") }
+    pass("checksum frame still works")
+    return true
+}
+if not do_checksum_frame() { all_ok = false }
+
+// Test 4: Bad CRC-16 frame should fail
+do_bad_crc16 := func() bool {
+    // Flip one CRC byte to make CRC invalid
+    BAD_CRC16_HEX := "68101068080b720000000000000000000000002f77ee16"
+    f := mbus.decode_frame(BAD_CRC16_HEX)
+    if f.checksum_valid == null { return fail("checksum_valid should not be null") }
+    if f.checksum_valid { return fail("bad CRC-16 should be invalid") }
+    pass("bad CRC-16 detected")
+    return true
+}
+if not do_bad_crc16() { all_ok = false }
+
+if all_ok {
+    std.io.println("All CRC-16 tests passed!")
+} else {
+    std.io.eprintln("Some CRC-16 tests FAILED!")
+}

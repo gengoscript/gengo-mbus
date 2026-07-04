@@ -1,0 +1,82 @@
+std := import("std")
+mbus := import("./mbus")
+
+test_frame_decode := func() bool {
+    // ACK frame: e5
+    f := mbus.decode_frame("e5")
+    if f.kind != mbus.FrameKind.ack {
+        std.io.eprintln("FAIL: ACK frame kind, got ", f.kind)
+        return false
+    }
+    std.io.println("PASS: ACK frame")
+
+    // Short frame: 10 5b 00 5b 16
+    f = mbus.decode_frame("105B005B16")
+    if f.kind != mbus.FrameKind.short {
+        std.io.eprintln("FAIL: short frame kind, got ", f.kind)
+        return false
+    }
+    if not f.checksum_valid {
+        std.io.eprintln("FAIL: short frame checksum")
+        return false
+    }
+    std.io.println("PASS: short frame")
+
+    // Control frame from fixture: 68 03 03 68 08 0B 72 85 16
+    f = mbus.decode_frame("68030368080B728516")
+    if f.kind != mbus.FrameKind.control {
+        std.io.eprintln("FAIL: control frame kind, got ", f.kind)
+        return false
+    }
+    if not f.checksum_valid {
+        std.io.eprintln("FAIL: control frame checksum")
+        return false
+    }
+    std.io.println("PASS: control frame")
+
+    // Long frame with spaces
+    f = mbus.decode_frame("68 3D 3D 68 08 0B 72 21 00 00 00 B0 5C 02")
+    if f.kind != mbus.FrameKind.long {
+        std.io.eprintln("FAIL: long frame kind, got ", f.kind)
+        return false
+    }
+    std.io.println("PASS: long frame with spaces")
+
+    return true
+}
+
+test_hex_helpers := func() bool {
+    // strip_hex removes spaces: test via decode_frame
+    // hex with spaces should decode same as without
+    f1 := mbus.decode_frame("68 3D 3D 68 08")
+    f2 := mbus.decode_frame("683D3D6808")
+    if f1.kind != f2.kind {
+        std.io.eprintln("FAIL: strip_hex mismatch")
+        return false
+    }
+    std.io.println("PASS: strip_hex")
+
+    return true
+}
+
+test_crc := func() bool {
+    // Long frame: correct fixture bytes (67 bytes total)
+    f := mbus.decode_frame("683D3D68080B7221000000B05C021B120000000C784904006402750A0001FD711E2F2F0A6620020AFB1A310502FD971D00002F2F2F2F2F2F2F2F2F2F2F2F2F2F2FDD16")
+    if not f.checksum_valid {
+        std.io.eprintln("FAIL: long frame checksum")
+        return false
+    }
+    std.io.println("PASS: CRC")
+    return true
+}
+
+all_ok := true
+if not test_hex_helpers() { all_ok = false }
+if not test_crc() { all_ok = false }
+if not test_frame_decode() { all_ok = false }
+
+if all_ok {
+    std.io.println("All tests passed!")
+} else {
+    std.io.eprintln("Some tests FAILED!")
+}

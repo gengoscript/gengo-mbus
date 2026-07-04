@@ -1,0 +1,296 @@
+std := import("std")
+mbus := import("./mbus")
+
+all_ok := true
+
+assert_true := func(v bool, msg string) bool {
+    if not v {
+        std.io.eprintln("FAIL: ", msg)
+        return false
+    }
+    return true
+}
+
+fail := func(msg string) bool {
+    std.io.eprintln("FAIL: ", msg)
+    return false
+}
+
+pass := func(msg string) {
+    std.io.println("PASS: ", msg)
+}
+
+// Helper: count diagnostics with a given code
+func count_diags(diags []mbus.Diagnostic, code string) int {
+    count := 0
+    for d in diags {
+        if d.code == code {
+            count = count + 1
+        }
+    }
+    return count
+}
+
+// ── Empty / Invalid Input ─────────────────────────────────────────────
+
+// Test 1: Empty string
+if not assert_true(true, "empty string test") { all_ok = false }
+do_empty := func() bool {
+    f := mbus.decode_frame("")
+    if f.kind != mbus.FrameKind.unknown { return fail("empty should be unknown") }
+    if count_diags(f.diagnostics, "invalid_hex") != 1 { return fail("expected invalid_hex diagnostic") }
+    pass("empty string")
+    return true
+}
+if not do_empty() { all_ok = false }
+
+// Test 2: Invalid hex characters
+do_bad_hex := func() bool {
+    f := mbus.decode_frame("ZZZZ")
+    if f.kind != mbus.FrameKind.unknown { return fail("bad hex should be unknown") }
+    if count_diags(f.diagnostics, "invalid_hex") != 1 { return fail("expected invalid_hex diagnostic") }
+    pass("invalid hex characters")
+    return true
+}
+if not do_bad_hex() { all_ok = false }
+
+// Test 3: Single non-frame byte
+do_single_byte := func() bool {
+    f := mbus.decode_frame("00")
+    if f.kind != mbus.FrameKind.unknown { return fail("unknown byte should be unknown") }
+    if count_diags(f.diagnostics, "unknown_frame") != 1 { return fail("expected unknown_frame diagnostic") }
+    pass("single non-frame byte")
+    return true
+}
+if not do_single_byte() { all_ok = false }
+
+// ── Truncated Frames ──────────────────────────────────────────────────
+
+// Test 4: Short frame truncated (< 5 bytes)
+do_short_truncated := func() bool {
+    f := mbus.decode_frame("105B00")  // 3 bytes, needs 5
+    if f.kind != mbus.FrameKind.short { return fail("should still parse as short kind") }
+    if count_diags(f.diagnostics, "short_frame_truncated") != 1 { return fail("expected short_frame_truncated") }
+    pass("short frame truncated")
+    return true
+}
+if not do_short_truncated() { all_ok = false }
+
+// Test 5: Long frame with mismatched L fields
+// Frame must be at least 9 bytes to avoid "long_frame_truncated"
+do_length_mismatch := func() bool {
+    // 68 03 04 68 08 0B 72 00 00 — L1=0x03, L2=0x04 (mismatched), 9 bytes
+    f := mbus.decode_frame("68030468080b720000")
+    if f.kind != mbus.FrameKind.long { return fail("should be long kind") }
+    if count_diags(f.diagnostics, "length_mismatch") != 1 { return fail("expected length_mismatch") }
+    pass("length mismatch")
+    return true
+}
+if not do_length_mismatch() { all_ok = false }
+
+// Test 6: Long frame truncated before minimum (needs 9 bytes)
+do_long_truncated_min := func() bool {
+    f := mbus.decode_frame("6803036808")  // 5 bytes, needs 9
+    if f.kind != mbus.FrameKind.long { return fail("should be long kind") }
+    if count_diags(f.diagnostics, "long_frame_truncated") != 1 { return fail("expected long_frame_truncated") }
+    pass("long frame truncated (< 9 bytes)")
+    return true
+}
+if not do_long_truncated_min() { all_ok = false }
+
+// Test 7: Long frame truncated (L says 3 but frame is shorter)
+do_long_truncated_payload := func() bool {
+    // 68 05 05 68 08 0B 72 — frame is 7 bytes, but L=5 says it needs 5+4=9 bytes total
+    f := mbus.decode_frame("68050568080B72")
+    if f.kind != mbus.FrameKind.long { return fail("should be long kind") }
+    if count_diags(f.diagnostics, "long_frame_truncated") != 1 { return fail("expected long_frame_truncated for payload") }
+    pass("long frame truncated (payload)")
+    return true
+}
+if not do_long_truncated_payload() { all_ok = false }
+
+// Test 8: Long frame with bad stop byte
+do_bad_stop := func() bool {
+    // Valid long frame but last byte is 0x00 instead of 0x16
+    // 68 07 07 68 08 0B 72 01 02 03 04 CS 00
+    // Calculate checksum: 08+0B+72+01+02+03+04 = 8+11+114+1+2+3+4 = 143 = 0x8F
+    BAD_STOP_HEX := "68070768080b72010203048f00"
+    f := mbus.decode_frame(BAD_STOP_HEX)
+    if f.kind != mbus.FrameKind.long { return fail("should be long kind") }
+    if f.checksum_valid == null { return fail("checksum_valid should not be null") }
+    if not f.checksum_valid { return fail("checksum should be valid") }
+    if count_diags(f.diagnostics, "invalid_stop") != 1 { return fail("expected invalid_stop diagnostic") }
+    pass("bad stop byte")
+    return true
+}
+if not do_bad_stop() { all_ok = false }
+
+// ── Checksum / CRC Errors ─────────────────────────────────────────────
+
+// Test 9: Bad checksum in long frame
+do_bad_checksum := func() bool {
+    // Take a valid long frame and flip the checksum byte
+    LONG_HEX := "683D3D68080B7221000000B05C021B120000000C784904006402750A0001FD711E2F2F0A6620020AFB1A310502FD971D00002F2F2F2F2F2F2F2F2F2F2F2F2F2F2FDD16"
+    // Flip last checksum byte: DD -> DE
+    BAD_CS := "683D3D68080B7221000000B05C021B120000000C784904006402750A0001FD711E2F2F0A6620020AFB1A310502FD971D00002F2F2F2F2F2F2F2F2F2F2F2F2F2F2FDE16"
+    f := mbus.decode_frame(BAD_CS)
+    if f.kind != mbus.FrameKind.long { return fail("should be long kind") }
+    if f.checksum_valid == null { return fail("checksum_valid should not be null") }
+    if f.checksum_valid { return fail("checksum should be invalid") }
+    if count_diags(f.diagnostics, "checksum") != 1 { return fail("expected checksum diagnostic") }
+    pass("bad checksum")
+    return true
+}
+if not do_bad_checksum() { all_ok = false }
+
+// Test 10: Bad CRC-16 in long frame
+do_bad_crc16 := func() bool {
+    // Valid CRC-16 frame from test_crc16: 68070768080b720100000036f816
+    // Flip CRC: 36 f8 → 37 f8
+    BAD_CRC16 := "68070768080b720100000037f816"
+    f := mbus.decode_frame(BAD_CRC16)
+    if f.kind != mbus.FrameKind.long { return fail("should be long kind") }
+    if f.checksum_valid == null { return fail("checksum_valid should not be null") }
+    if f.checksum_valid { return fail("CRC-16 should be invalid") }
+    if count_diags(f.diagnostics, "crc16") != 1 { return fail("expected crc16 diagnostic") }
+    pass("bad CRC-16")
+    return true
+}
+if not do_bad_crc16() { all_ok = false }
+
+// ── Telegram Edge Cases ───────────────────────────────────────────────
+
+// Test 11: Variable data telegram with truncated payload
+do_truncated_variable := func() bool {
+    // Long frame with CI=0x72 but payload is only 3 bytes (needs 12 for header)
+    // 68 06 06 68 08 0B 72 01 02 03 CS 16
+    // body = 08 0B 72 01 02 03 = 6 bytes → checksum = 8+11+114+1+2+3 = 139 = 0x8B
+    TRUNC_VAR := "68060668080b720102038b16"
+    result := mbus.decode(TRUNC_VAR)
+    if result.ok { return fail("truncated variable data should fail") }
+    if result.telegram == null { return fail("telegram should not be null") }
+    if result.telegram.kind != mbus.ApplicationKind.variable_data { return fail("should be variable_data kind") }
+    if count_diags(result.telegram.diagnostics, "truncated_variable_header") != 1 { return fail("expected truncated_variable_header") }
+    pass("truncated variable data")
+    return true
+}
+if not do_truncated_variable() { all_ok = false }
+
+// Test 12: Fixed data telegram with truncated payload
+do_truncated_fixed := func() bool {
+    // Long frame with CI=0x73 but payload is only 10 bytes (needs 16 minimum)
+    // 68 0D 0D 68 08 0B 73 01 02 03 04 05 06 07 08 09 0A CS 16
+    // body = 08 0B 73 + 10 bytes payload = 13 bytes → L = 13
+    // checksum = 8+11+115 + sum(1..10) = 134 + 55 = 189 = 0xBD
+    TRUNC_FIXED := "680d0d68080b730102030405060708090a0abd16"
+    result := mbus.decode(TRUNC_FIXED)
+    if result.ok { return fail("truncated fixed data should fail") }
+    if result.telegram == null { return fail("telegram should not be null") }
+    if result.telegram.kind != mbus.ApplicationKind.fixed_data { return fail("should be fixed_data kind") }
+    if count_diags(result.telegram.diagnostics, "truncated_fixed_data") != 1 { return fail("expected truncated_fixed_data") }
+    pass("truncated fixed data")
+    return true
+}
+if not do_truncated_fixed() { all_ok = false }
+
+// Test 13: Unknown CI field
+do_unknown_ci := func() bool {
+    // Valid frame with CI=0xFF (unknown)
+    // 68 04 04 68 08 0B FF 01 02 CS 16
+    // body = 08 0B FF 01 02 = 5 bytes → L = 5
+    // checksum = 8+11+255+1+2 = 277 = 0x115 → 0x15
+    UNKNOWN_CI := "68050568080bff01021516"
+    result := mbus.decode(UNKNOWN_CI)
+    if result.ok { return fail("unknown CI should fail") }
+    if result.telegram == null { return fail("telegram should not be null") }
+    if result.telegram.kind != mbus.ApplicationKind.unknown { return fail("should be unknown kind") }
+    if count_diags(result.telegram.diagnostics, "unknown_ci") != 1 { return fail("expected unknown_ci diagnostic") }
+    pass("unknown CI field")
+    return true
+}
+if not do_unknown_ci() { all_ok = false }
+
+// ── Record Edge Cases ─────────────────────────────────────────────────
+
+// Test 14: Record with no_data DIF (0x00)
+do_nodata_dif := func() bool {
+    // Variable data frame with one no_data record
+    // Header (12 bytes): 00 00 00 00 00 00 00 00 00 00 00 00
+    // DIF 0x00 = no_data, no VIF needed? Actually DIF 0x00 has no_data with length 0
+    // But we still need a VIF byte... Let me use a proper frame
+    // Frame: 68 L L 68 08 0B 72 header DIF(0x00) VIF(0x00) CS 16
+    // Header = 12 zero bytes
+    // DIF=0x00 (no data, length 0), VIF=0x00 (energy, 0.001 Wh)
+    // payload after CI = 12 + 1 + 1 = 14 bytes
+    // L = 3 + 14 = 17 = 0x11
+    // checksum = 8+11+114 + 0*14 = 133 = 0x85
+    NODATA_HEX := "68111168080b720000000000000000000000000000008516"
+    result := mbus.decode(NODATA_HEX)
+    if not result.ok { return fail("no_data record should not fail decode") }
+    if result.telegram == null { return fail("null telegram") }
+    var vdt ?mbus.VariableDataTelegram = null
+    body := result.telegram.body
+    if body != null {
+        switch body {
+            case .variable_data as vd { vdt = vd }
+            default { }
+        }
+    }
+    if vdt == null { return fail("expected variable_data body") }
+    records := vdt.records
+    if std.core.len(records) != 1 { return fail("expected 1 record, got " + std.conv.to_string(std.core.len(records))) }
+    rec := records[0]
+    if rec.dif.data_encoding != mbus.DataEncoding.no_data { return fail("expected no_data encoding") }
+    pass("no_data DIF record")
+    return true
+}
+if not do_nodata_dif() { all_ok = false }
+
+// Test 15: Frame with only filler byte (0x2F) after header
+do_filler_only := func() bool {
+    // Variable data frame: header + 0x2F (filler, end of records)
+    // payload after CI = 12 zero header bytes + 2F = 13 bytes
+    // L = 3 + 13 = 16 = 0x10
+    // checksum = 8+11+114 + 0*12 + 47 = 180 = 0xB4
+    FILLER_HEX := "68101068080b7200000000000000000000000000002fb416"
+    result := mbus.decode(FILLER_HEX)
+    if not result.ok { return fail("filler-only should decode ok") }
+    if result.telegram == null { return fail("null telegram") }
+    var vdt ?mbus.VariableDataTelegram = null
+    body := result.telegram.body
+    if body != null {
+        switch body {
+            case .variable_data as vd { vdt = vd }
+            default { }
+        }
+    }
+    if vdt == null { return fail("expected variable_data body") }
+    if std.core.len(vdt.records) != 0 { return fail("expected 0 records, got " + std.conv.to_string(std.core.len(vdt.records))) }
+    pass("filler-only records")
+    return true
+}
+if not do_filler_only() { all_ok = false }
+
+// ── Control Frame ─────────────────────────────────────────────────────
+
+// Test 16: Control frame (empty payload)
+do_control_frame := func() bool {
+    // Long frame with payload_len = 0 → control frame
+    // 68 03 03 68 08 0B 72 CS 16
+    // body = 08 0B 72 = 3 bytes → L = 3, checksum = 8+11+114 = 133 = 0x85
+    CTRL_HEX := "68030368080b728516"
+    f := mbus.decode_frame(CTRL_HEX)
+    if f.kind != mbus.FrameKind.control { return fail("expected control kind, got " + std.conv.to_string(f.kind)) }
+    if not f.checksum_valid { return fail("control frame checksum should be valid") }
+    pass("control frame")
+    return true
+}
+if not do_control_frame() { all_ok = false }
+
+// ── Result ────────────────────────────────────────────────────────────
+
+if all_ok {
+    std.io.println("All edge case tests passed!")
+} else {
+    std.io.eprintln("Some edge case tests FAILED!")
+}

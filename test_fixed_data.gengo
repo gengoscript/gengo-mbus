@@ -1,0 +1,179 @@
+std := import("std")
+mbus := import("./mbus")
+
+// Fixed data test frame (CI=0x73, Mode 1)
+// 68 13 13 68 08 0B 73 00 00 00 00 01 00 29 3E 78 56 34 12 00 00 00 00 00 00 00 00 02 16
+FIXED_DATA_HEX := "68131368080b73000000000100293e78563412000000000216"
+
+all_ok := true
+
+assert_true := func(v bool, msg string) bool {
+    if not v {
+        std.io.eprintln("FAIL: ", msg)
+        return false
+    }
+    return true
+}
+
+fail := func(msg string) bool {
+    std.io.eprintln("FAIL: ", msg)
+    return false
+}
+
+pass := func(msg string) {
+    std.io.println("PASS: ", msg)
+}
+
+// Test 1: Frame decode
+do_frame := func() bool {
+    f := mbus.decode_frame(FIXED_DATA_HEX)
+    if f.kind != mbus.FrameKind.long { return fail("expected long frame") }
+    if not f.checksum_valid { return fail("checksum should be valid") }
+    pass("fixed data frame decode")
+    return true
+}
+if not do_frame() { all_ok = false }
+
+// Test 2: Telegram decode
+do_telegram := func() bool {
+    result := mbus.decode(FIXED_DATA_HEX)
+    if not result.ok { return fail("decode should succeed") }
+    if result.telegram == null { return fail("telegram should not be null") }
+    if result.telegram.kind != mbus.ApplicationKind.fixed_data { return fail("expected fixed_data kind, got " + std.conv.to_string(result.telegram.kind)) }
+    pass("fixed data telegram decode")
+    return true
+}
+if not do_telegram() { all_ok = false }
+
+// Test 3: Header fields
+do_header := func() bool {
+    result := mbus.decode(FIXED_DATA_HEX)
+    t := result.telegram
+    if t == null { return fail("null telegram") }
+
+    var fdt ?mbus.FixedDataTelegram = null
+    body := t.body
+    if body != null {
+        switch body {
+            case .fixed_data as fd { fdt = fd }
+            default { }
+        }
+    }
+    if fdt == null { return fail("expected fixed_data body") }
+
+    fd := fdt
+    h := fd.header
+
+    if not assert_true(h.identification == "00000000", "identification number") { return false }
+    if not assert_true(h.access_number == 1, "access number") { return false }
+    if not assert_true(h.status == 0, "status") { return false }
+    if not assert_true(h.medium_unit != null, "medium_unit should not be null") { return false }
+
+    mu := h.medium_unit
+    if not assert_true(mu.medium_code == 0, "medium code") { return false }
+    if not assert_true(mu.medium == "other", "medium name") { return false }
+    if not assert_true(mu.counter_1_unit.label == "l", "counter_1 unit label") { return false }
+    if not assert_true(mu.counter_1_unit.symbol == "l", "counter_1 unit symbol") { return false }
+    if not assert_true(mu.counter_1_unit.shift == 0, "counter_1 unit shift") { return false }
+    if not assert_true(mu.counter_2_unit.label == "same_but_historic", "counter_2 unit label") { return false }
+
+    pass("fixed data header fields")
+    return true
+}
+if not do_header() { all_ok = false }
+
+// Test 4: Counter values and units
+do_counters := func() bool {
+    result := mbus.decode(FIXED_DATA_HEX)
+    t := result.telegram
+    if t == null { return fail("null telegram") }
+
+    var fdt ?mbus.FixedDataTelegram = null
+    body := t.body
+    if body != null {
+        switch body {
+            case .fixed_data as fd { fdt = fd }
+            default { }
+        }
+    }
+    if fdt == null { return fail("expected fixed_data body") }
+
+    fd := fdt
+    counters := fd.counters
+    if std.core.len(counters) != 2 { return fail("expected 2 counters, got " + std.conv.to_string(std.core.len(counters))) }
+
+    c1 := counters[0]
+    c2 := counters[1]
+
+    // Counter 1: value=12345678, unit=l, shift=0, so scaled value = 12345678
+    if not assert_true(c1.value == "12345678", "counter1 value") { return false }
+    if not assert_true(c1.unit.name == "l", "counter1 unit name") { return false }
+    if not assert_true(c1.unit.symbol == "l", "counter1 unit symbol") { return false }
+    if not assert_true(not c1.scaled, "counter1 should not be marked scaled (shift=0)") { return false }
+
+    // Counter 2: value=0, unit inherits from counter1 (same_but_historic -> l), shift=0
+    if not assert_true(c2.value == "0", "counter2 value") { return false }
+    if not assert_true(c2.unit.name == "l", "counter2 unit name (inherited)") { return false }
+    if not assert_true(c2.unit.symbol == "l", "counter2 unit symbol (inherited)") { return false }
+
+    pass("fixed data counters")
+    return true
+}
+if not do_counters() { all_ok = false }
+
+// Test 5: Fixed data with scaling
+do_scaling := func() bool {
+    // Build a frame where counter1 unit has shift=1 (10x multiplier)
+    // Use medium/unit bytes: 0x2A 0x3E -> c1=l_10 (shift=1), c2=same_but_historic
+    // Payload: ID=00000000, access=1, status=0, mu=2A3E, c1=1234 (BCD), c2=0
+    // Frame: 68 L L 68 08 0B 73 00 00 00 00 01 00 2A 3E 34 12 00 00 00 00 00 00 00 00 CS 16
+
+    // Compute checksum
+    // body = 08 0B 73 00 00 00 00 01 00 2A 3E 34 12 00 00 00 00 00 00 00 00
+    // sum = 8 + 11 + 115 + 0 + 0 + 0 + 0 + 1 + 0 + 42 + 62 + 52 + 18 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0
+    // = 8 + 11 + 115 + 1 + 42 + 62 + 52 + 18 = 309
+    // 309 & 0xFF = 309 = 0x135 = 0x35 = 53
+
+    // Wait, let me just use a known hex string
+    SCALED_HEX := "68131368080b730000000001002a3e34120000000000003516"
+
+    result := mbus.decode(SCALED_HEX)
+    if not result.ok {
+        std.io.eprintln("scaled decode failed:")
+        for d in result.diagnostics {
+            std.io.eprintln("  ", d.code, ": ", d.msg)
+        }
+        return fail("scaled decode should succeed")
+    }
+
+    t := result.telegram
+    if t == null { return fail("null telegram") }
+
+    var fdt ?mbus.FixedDataTelegram = null
+    body := t.body
+    if body != null {
+        switch body {
+            case .fixed_data as fd { fdt = fd }
+            default { }
+        }
+    }
+    if fdt == null { return fail("expected fixed_data body") }
+
+    fd := fdt
+    counters := fd.counters
+    c1 := counters[0]
+
+    // l_10 has shift=1, so value 1234 becomes 12340
+    if not assert_true(c1.value == "12340", "scaled counter1 value: expected 12340, got " + c1.value) { return false }
+    if not assert_true(c1.scaled, "counter1 should be marked scaled") { return false }
+
+    pass("fixed data scaling")
+    return true
+}
+if not do_scaling() { all_ok = false }
+
+if all_ok {
+    std.io.println("All fixed data tests passed!")
+} else {
+    std.io.eprintln("Some fixed data tests FAILED!")
+}

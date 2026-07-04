@@ -1,0 +1,114 @@
+std := import("std")
+mbus := import("./mbus")
+
+// ── Test helpers ─────────────────────────────────────────────────────
+
+assert_true := func(v bool, msg string) bool {
+    if not v {
+        std.io.eprintln("FAIL: ", msg)
+        return false
+    }
+    return true
+}
+
+fail := func(msg string) bool {
+    std.io.eprintln("FAIL: ", msg)
+    return false
+}
+
+pass := func(msg string) {
+    std.io.println("PASS: ", msg)
+}
+
+// ── Fixture data (from pyMeterBus tests/fixtures/) ─────────────────────
+
+ACK_HEX := "e5"
+SHORT_HEX := "105B005B16"
+CONTROL_HEX := "68030368080B728516"
+LONG_HEX := "683D3D68080B7221000000B05C021B120000000C784904006402750A0001FD711E2F2F0A6620020AFB1A310502FD971D00002F2F2F2F2F2F2F2F2F2F2F2F2F2F2FDD16"
+TELEGRAM_HEX := "685353680805723408005496153200F200000001FD1B0002FC0348522574D41122FC0348522574C81112FC0348522574B4160265D00822657008126523090172184265E408820165DD080C783408005403FD0F00000404833B87D6120004833C87D612001FC016"
+
+// ── Tests ─────────────────────────────────────────────────────────────
+
+all_ok := true
+
+// ACK frame
+do_ack := func() bool {
+    f := mbus.decode_frame(ACK_HEX)
+    if f.kind != mbus.FrameKind.ack { return fail("ACK frame kind") }
+    pass("ACK frame")
+    return true
+}
+if not do_ack() { all_ok = false }
+
+// Short frame
+do_short := func() bool {
+    f := mbus.decode_frame(SHORT_HEX)
+    if f.kind != mbus.FrameKind.short { return fail("short frame kind") }
+    if not f.checksum_valid { return fail("short frame checksum") }
+    pass("short frame")
+    return true
+}
+if not do_short() { all_ok = false }
+
+// Control frame
+do_control := func() bool {
+    f := mbus.decode_frame(CONTROL_HEX)
+    if f.kind != mbus.FrameKind.control { return fail("control frame kind") }
+    if not f.checksum_valid { return fail("control frame checksum") }
+    pass("control frame")
+    return true
+}
+if not do_control() { all_ok = false }
+
+// Long frame
+do_long := func() bool {
+    f := mbus.decode_frame(LONG_HEX)
+    if f.kind != mbus.FrameKind.long { return fail("long frame kind") }
+    if not f.checksum_valid { return fail("long frame checksum") }
+    pass("long frame")
+    return true
+}
+if not do_long() { all_ok = false }
+
+// Spaces handling
+do_spaces := func() bool {
+    f1 := mbus.decode_frame("68 3D 3D 68 08")
+    f2 := mbus.decode_frame("683D3D6808")
+    if f1.kind != f2.kind { return fail("spaces handling") }
+    pass("spaces")
+    return true
+}
+if not do_spaces() { all_ok = false }
+
+// Invalid hex (should not crash)
+do_invalid := func() bool {
+    mbus.decode_frame("ZZZ")
+    pass("invalid hex")
+    return true
+}
+if not do_invalid() { all_ok = false }
+
+// Empty hex (should not crash)
+do_empty := func() bool {
+    mbus.decode_frame("")
+    pass("empty hex")
+    return true
+}
+if not do_empty() { all_ok = false }
+
+// Telegram decode
+do_telegram := func() bool {
+    result := mbus.decode(TELEGRAM_HEX)
+    if not result.ok { return fail("telegram decode") }
+    if result.telegram == null { return fail("telegram body") }
+    pass("telegram decode")
+    return true
+}
+if not do_telegram() { all_ok = false }
+
+if all_ok {
+    std.io.println("All tests passed!")
+} else {
+    std.io.eprintln("Some tests FAILED!")
+}

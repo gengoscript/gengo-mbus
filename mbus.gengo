@@ -1,0 +1,2285 @@
+// mbus.gengo — M-Bus (EN 13757) frame and telegram decoder.
+//
+// Accepts hex strings (with or without spaces) at the public API,
+// converts to binary internally via std.hex.decode and std.bytes.
+
+std := import("std")
+b   := std.bytes
+hex := std.hex
+
+// ════════════════════════════════════════════════════════════════════════
+// Core types
+// ════════════════════════════════════════════════════════════════════════
+
+pub type DecodeMode enum { strict, lenient, compat }
+
+pub type Severity enum { info, warning, error, fatal }
+
+pub type FrameKind enum { ack, short, control, long, unknown }
+
+pub type ApplicationKind enum {
+    none, variable_data, fixed_data, compact_data, format_data,
+    manufacturer_specific, encrypted, unknown,
+}
+
+pub type ValueType enum { none, integer, decimal, string, binary, date, datetime, unknown }
+
+pub type DataEncoding enum { no_data, integer, bcd, real, variable_length, special_function, unknown }
+
+pub type FunctionType enum { instantaneous, maximum, minimum, error_state, special_function, unknown }
+
+pub type ControlFunction enum { snd_nke, snd_ud, req_ud1, req_ud2, rsp_ud, unknown }
+
+pub type Direction enum { master_to_slave, slave_to_master, unknown }
+
+pub type Diagnostic struct {
+    severity Severity,
+    code     string,
+    msg      string,
+    offset   ?int,
+}
+
+pub type ControlField struct {
+    raw           int,
+    direction     Direction,
+    function      ControlFunction,
+    frame_count   bool,
+    flow_control  bool,
+}
+
+pub type StatusFlags struct {
+    power_outage          bool,
+    permanent_error       bool,
+    temporary_error       bool,
+    date_time_error       bool,
+    manufacturer_specific bool,
+    cumulative            bool,
+}
+
+pub type AckFrame struct { raw string }
+
+pub type ShortFrame struct {
+    raw     string,
+    control ControlField,
+    address int,
+}
+
+pub type ControlFrame struct {
+    raw     string,
+    length  int,
+    control ControlField,
+    address int,
+    ci      int,
+}
+
+pub type LongFrame struct {
+    raw     string,
+    length  int,
+    control ControlField,
+    address int,
+    ci      int,
+    payload string,
+}
+
+pub type FrameBody variant {
+    ack(AckFrame),
+    short(ShortFrame),
+    control(ControlFrame),
+    long(LongFrame),
+}
+
+pub type Frame struct {
+    kind           FrameKind,
+    body           ?FrameBody,
+    raw            string,
+    checksum       ?int,
+    checksum_valid ?bool,
+    diagnostics    []Diagnostic,
+}
+
+pub type Unit struct {
+    name   string,
+    symbol string,
+}
+
+pub type DataInformation struct {
+    raw              string,
+    data_encoding    DataEncoding,
+    data_length      ?int,
+    function         FunctionType,
+    storage_number   int,
+    tariff           int,
+    subunit          int,
+    extension_bytes  string,
+}
+
+pub type ValueInformation struct {
+    raw              string,
+    unit             Unit,
+    vif_kind         string,
+    multiplier       int,
+    extension_bytes  string,
+    custom_vif       ?string,
+    enhancement      string,
+}
+
+pub type DecodedValue struct {
+    raw    string,
+    value  string,
+    val_type ValueType,
+    unit   Unit,
+    scaled bool,
+}
+
+pub type DataRecord struct {
+    raw                 string,
+    dif                 DataInformation,
+    vif                 ValueInformation,
+    value               DecodedValue,
+    function            FunctionType,
+    storage_number      int,
+    tariff              int,
+    subunit             int,
+    more_records_follow bool,
+    diagnostics         []Diagnostic,
+}
+
+pub type VariableDataHeader struct {
+    identification   string,
+    manufacturer     string,
+    version          int,
+    medium           int,
+    access_number    int,
+    status           int,
+    signature        string,
+}
+
+pub type FixedDataUnit struct {
+    code   int,
+    label  string,
+    symbol string,
+    shift  int,
+}
+
+pub type FixedDataMediumUnit struct {
+    raw            string,
+    medium_code    int,
+    medium         string,
+    counter_1_unit FixedDataUnit,
+    counter_2_unit FixedDataUnit,
+}
+
+pub type FixedDataHeader struct {
+    identification  string,
+    access_number   int,
+    status          int,
+    medium_unit     ?FixedDataMediumUnit,
+}
+
+pub type VariableDataTelegram struct {
+    header             VariableDataHeader,
+    records            []DataRecord,
+    more_records_follow bool,
+}
+
+pub type FixedDataTelegram struct {
+    header         FixedDataHeader,
+    counters       []DecodedValue,
+    undecoded_data string,
+}
+
+pub type CompactDataTelegram struct {
+    format_signature  int,
+    full_frame_crc    int,
+    compact_data      string,
+}
+
+pub type FormatDataTelegram struct {
+    format_signature  int,
+    descriptors       []DataRecord,
+}
+
+pub type TelegramBody variant {
+    variable_data(VariableDataTelegram),
+    fixed_data(FixedDataTelegram),
+    compact_data(CompactDataTelegram),
+    format_data(FormatDataTelegram),
+}
+
+pub type Telegram struct {
+    kind        ApplicationKind,
+    body        ?TelegramBody,
+    diagnostics []Diagnostic,
+}
+
+pub type DecodeResult struct {
+    ok          bool,
+    frame       ?Frame,
+    telegram    ?Telegram,
+    diagnostics []Diagnostic,
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// Constants
+// ════════════════════════════════════════════════════════════════════════
+
+const START_ACK    := 0xE5
+const START_SHORT  := 0x10
+const START_LONG   := 0x68
+const STOP_BYTE    := 0x16
+
+const VIF_EXTENSION         := 0x80
+const VIF_MANUFACTURER_SPEC := 0x7F
+const VIF_ANY_VIF           := 0x7E
+const VIF_CUSTOM_VIF        := 0x7C
+const VIF_MAIN_EXTENSION    := 0xFD
+const VIF_ALT_EXTENSION     := 0xFB
+const VIF_VIFE_MORE         := 0x80
+const VIF_VIFE_ERROR        := 0x40
+const MAX_VIFES             := 10
+
+const CI_VARIABLE_DATA_LSB := 0x72
+const CI_VARIABLE_DATA_MSB := 0x76
+const CI_FIXED_DATA_LSB    := 0x73
+const CI_FIXED_DATA_MSB    := 0x77
+const CI_COMPACT_NO_HEADER := 0x79
+const CI_COMPACT_SHORT_HDR := 0x7B
+const CI_FORMAT_NO_HEADER  := 0x69
+const CI_FORMAT_SHORT_HDR  := 0x6A
+const CI_FORMAT_LONG_HDR   := 0x6B
+
+const FILLER_BYTE                 := 0x2F
+const MANUFACTURER_SPECIFIC       := 0x0F
+const MANUFACTURER_SPECIFIC_MORE  := 0x1F
+const VARIABLE_DATA_HEADER_LEN    := 12
+const FIXED_DATA_HEADER_LEN       := 8
+const FIXED_DATA_COUNTER_LEN      := 4
+
+// ════════════════════════════════════════════════════════════════════════
+// Internal helpers
+// ════════════════════════════════════════════════════════════════════════
+
+type VifRangeEntry struct {
+    min    int,
+    max    int,
+    name   string,
+    symbol string,
+    kind   string,
+    shift  int,
+}
+
+type VifExtensionEntry struct {
+    code   int,
+    name   string,
+    symbol string,
+    kind   string,
+    exp    int,
+}
+
+type DifEncodingEntry struct {
+    encoding DataEncoding,
+    length   ?int,
+}
+
+func strip_hex(h string) string {
+    result := ""
+    for i := 0; i < std.core.len(h); i++ {
+        c := h[i]
+        if c != " " and c != "\t" and c != "\n" and c != "\r" {
+            result = result + c
+        }
+    }
+    return result
+}
+
+func is_hex_char(c string) bool {
+    bval := b.at(c, 0)
+    if bval >= 0x30 and bval <= 0x39 { return true }   // 0-9
+    if bval >= 0x61 and bval <= 0x66 { return true }   // a-f
+    if bval >= 0x41 and bval <= 0x46 { return true }   // A-F
+    return false
+}
+
+func hex_to_binary(hex_str string) ?string {
+    clean := strip_hex(hex_str)
+    n := std.core.len(clean)
+    if n == 0 { return null }
+    if (n & 1) != 0 { return null }
+    for i := 0; i < n; i++ {
+        if not is_hex_char(clean[i]) { return null }
+    }
+    return hex.decode(clean)
+}
+
+func byte_at(data string, idx int) int {
+    return b.at(data, idx)
+}
+
+func bytes_len(data string) int {
+    return b.len(data)
+}
+
+func bytes_slice(data string, start int, count int) string {
+    return b.slice(data, start, start + count)
+}
+
+func bytes_to_ints(data string) []int {
+    return b.unpack(data)
+}
+
+func int_to_hex(val int) string {
+    if val < 0 { val = val & 0xFFFFFFFF }
+    return std.conv.to_string("0x" + std.fmt.format("%X", val))
+}
+
+func nibble_to_int(nibble int) int {
+    return nibble & 0x0F
+}
+
+func power10(exp int) int {
+    if exp == 0 { return 1 }
+    if exp < 0 { return 0 }
+    result := 1
+    for i := 0; i < exp; i++ {
+        result = result * 10
+    }
+    return result
+}
+
+func time_multiplier_value(sel int) int {
+    if sel == 0 { return 1 }
+    if sel == 1 { return 60 }
+    if sel == 2 { return 3600 }
+    if sel == 3 { return 86400 }
+    return 1
+}
+
+func long_duration_multiplier_value(sel int) int {
+    if sel == 0 { return 3600 }
+    if sel == 1 { return 86400 }
+    if sel == 2 { return 1 }
+    if sel == 3 { return 1 }
+    return 1
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// CRC functions (operate on hex strings, public API)
+// ════════════════════════════════════════════════════════════════════════
+
+pub func checksum(hex_str string) ?int {
+    bin := hex_to_binary(hex_str)
+    if bin == null { return null }
+    n := b.len(bin)
+    var sum int = 0
+    for i := 0; i < n; i++ {
+        sum += b.at(bin, i)
+    }
+    return sum & 0xFF
+}
+
+pub func crc16_en13757(hex_str string) ?int {
+    bin := hex_to_binary(hex_str)
+    if bin == null { return null }
+    n := b.len(bin)
+    var crc int = 0
+    for i := 0; i < n; i++ {
+        crc ^= b.at(bin, i)
+        for j := 0; j < 8; j++ {
+            if (crc & 1) != 0 {
+                crc = ((crc >> 1) ^ 0x3D65) & 0xFFFF
+            } else {
+                crc >>= 1
+            }
+        }
+    }
+    return crc ^ 0xFFFF
+}
+
+func crc_of_binary(data string) int {
+    n := b.len(data)
+    var sum int = 0
+    for i := 0; i < n; i++ {
+        sum += b.at(data, i)
+    }
+    return sum & 0xFF
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// Frame decoder
+// ════════════════════════════════════════════════════════════════════════
+
+func decode_control_field(byte_val int) ControlField {
+    // EN 13757-2 C-field decoding:
+    // Bit 6: DIR (0 = slave to master, 1 = master to slave)
+    // Bit 5: FCB (master->slave) / ACD (slave->master)
+    // Bit 4: FCV (master->slave) / DFC (slave->master)
+    // Function by exact byte value patterns
+
+    dir_val := (byte_val >> 6) & 0x01
+    direction := Direction.unknown
+    if dir_val == 0 { direction = Direction.slave_to_master }
+    if dir_val == 1 { direction = Direction.master_to_slave }
+
+    fcb_acd := (byte_val & 0x20) != 0
+    fcv_dfc := (byte_val & 0x10) != 0
+
+    function := ControlFunction.unknown
+    if direction == Direction.master_to_slave {
+        if byte_val == 0x40 { function = ControlFunction.snd_nke }
+        if byte_val == 0x53 or byte_val == 0x73 { function = ControlFunction.snd_ud }
+        if byte_val == 0x5B or byte_val == 0x7B { function = ControlFunction.req_ud2 }
+        if byte_val == 0x5A or byte_val == 0x7A { function = ControlFunction.req_ud1 }
+    }
+    if direction == Direction.slave_to_master {
+        if (byte_val & 0x0F) == 0x08 { function = ControlFunction.rsp_ud }
+    }
+
+    return ControlField{
+        raw: byte_val,
+        direction: direction,
+        function: function,
+        frame_count: fcb_acd,
+        flow_control: fcv_dfc,
+    }
+}
+
+pub func decode_status_flags(status_byte int) StatusFlags {
+    return StatusFlags{
+        power_outage:          (status_byte & 0x10) != 0,
+        permanent_error:       (status_byte & 0x20) != 0,
+        temporary_error:       (status_byte & 0x40) != 0,
+        date_time_error:       (status_byte & 0x08) != 0,
+        manufacturer_specific: (status_byte & 0x80) != 0,
+        cumulative:            (status_byte & 0x01) != 0,
+    }
+}
+
+pub func decode_frame(hex_str string) Frame {
+    diags := []
+    bin := hex_to_binary(hex_str)
+    if bin == null {
+        diags = append_diag(diags, Severity.error, "invalid_hex", "invalid hex input", null)
+        return Frame{ kind: FrameKind.unknown, body: null, raw: hex_str, checksum: null, checksum_valid: null, diagnostics: diags }
+    }
+    n := b.len(bin)
+    if n < 1 {
+        diags = append_diag(diags, Severity.error, "no_data", "no data provided", null)
+        return Frame{ kind: FrameKind.unknown, body: null, raw: hex_str, checksum: null, checksum_valid: null, diagnostics: diags }
+    }
+
+    first := b.at(bin, 0)
+
+    // ACK frame
+    if first == START_ACK {
+        body := FrameBody.ack(AckFrame{ raw: hex_str })
+        return Frame{ kind: FrameKind.ack, body: body, raw: hex_str, checksum: null, checksum_valid: null, diagnostics: diags }
+    }
+
+    // Short frame
+    if first == START_SHORT {
+        if n < 5 {
+            diags = append_diag(diags, Severity.error, "short_frame_truncated", "short frame requires 5 bytes", n)
+            return Frame{ kind: FrameKind.short, body: null, raw: hex_str, checksum: null, checksum_valid: null, diagnostics: diags }
+        }
+        control := decode_control_field(b.at(bin, 1))
+        address := b.at(bin, 2)
+        cs := b.at(bin, 3)
+        stop := b.at(bin, 4)
+
+        if stop != STOP_BYTE {
+            diags = append_diag(diags, Severity.error, "invalid_stop", "expected 0x16", 4)
+        }
+
+        cs_bytes := bytes_slice(bin, 1, 2)
+        cs_calc := crc_of_binary(cs_bytes)
+        cs_valid := cs == cs_calc
+        if not cs_valid {
+            diags = append_diag(diags, Severity.error, "checksum", "checksum mismatch", 3)
+        }
+
+        body := FrameBody.short(ShortFrame{ raw: hex_str, control: control, address: address })
+        return Frame{ kind: FrameKind.short, body: body, raw: hex_str, checksum: cs, checksum_valid: cs_valid, diagnostics: diags }
+    }
+
+    // Long/Control frame
+    if first == START_LONG {
+        if n < 9 {
+            diags = append_diag(diags, Severity.error, "long_frame_truncated", "long frame requires at least 9 bytes", n)
+            return Frame{ kind: FrameKind.long, body: null, raw: hex_str, checksum: null, checksum_valid: null, diagnostics: diags }
+        }
+
+        l_field := b.at(bin, 1)
+        l_field2 := b.at(bin, 2)
+        if l_field != l_field2 {
+            diags = append_diag(diags, Severity.error, "length_mismatch", "length fields differ", 1)
+            return Frame{ kind: FrameKind.long, body: null, raw: hex_str, checksum: null, checksum_valid: null, diagnostics: diags }
+        }
+
+        start2 := b.at(bin, 3)
+        if start2 != START_LONG {
+            diags = append_diag(diags, Severity.error, "invalid_start2", "expected second 0x68", 3)
+        }
+
+        control := decode_control_field(b.at(bin, 4))
+        address := b.at(bin, 5)
+        ci := b.at(bin, 6)
+
+        payload_len := l_field - 3
+        if payload_len < 0 {
+            diags = append_diag(diags, Severity.error, "invalid_length", "payload length negative", 1)
+            return Frame{ kind: FrameKind.long, body: null, raw: hex_str, checksum: null, checksum_valid: null, diagnostics: diags }
+        }
+
+        expected_total := 9 + payload_len
+        if n < expected_total {
+            diags = append_diag(diags, Severity.error, "long_frame_truncated", "frame shorter than expected", n)
+            return Frame{ kind: FrameKind.long, body: null, raw: hex_str, checksum: null, checksum_valid: null, diagnostics: diags }
+        }
+
+        payload := bytes_slice(bin, 7, payload_len)
+
+        // Determine if frame uses 1-byte checksum or 2-byte CRC-16
+        checksum_total := 9 + payload_len   // 4 header + 3 control + payload + 1 checksum + 1 stop
+        crc16_total    := 10 + payload_len  // 4 header + 3 control + payload + 2 CRC + 1 stop
+
+        var cs int
+        var cs_valid bool
+
+        if n == checksum_total {
+            // Standard 1-byte checksum frame
+            cs = b.at(bin, 7 + payload_len)
+            stop := b.at(bin, 8 + payload_len)
+            if stop != STOP_BYTE {
+                diags = append_diag(diags, Severity.error, "invalid_stop", "expected 0x16", (8 + payload_len))
+            }
+            cs_bytes := bytes_slice(bin, 4, l_field)
+            cs_calc := crc_of_binary(cs_bytes)
+            cs_valid = (cs == cs_calc)
+            if not cs_valid {
+                diags = append_diag(diags, Severity.error, "checksum", "checksum mismatch", (7 + payload_len))
+            }
+        } else if n >= crc16_total {
+            // CRC-16 frame
+            stop := b.at(bin, 9 + payload_len)
+            if stop != STOP_BYTE {
+                diags = append_diag(diags, Severity.error, "invalid_stop", "expected 0x16", (9 + payload_len))
+            }
+            crc_l := b.at(bin, 7 + payload_len)
+            crc_h := b.at(bin, 8 + payload_len)
+            cs = crc_l | (crc_h << 8)
+
+            crc_data := bytes_slice(bin, 4, l_field)
+            crc_calc_result := crc16_en13757(hex.encode(crc_data))
+            if crc_calc_result != null {
+                cs_valid = (cs == crc_calc_result)
+            } else {
+                cs_valid = false
+            }
+            if not cs_valid {
+                diags = append_diag(diags, Severity.error, "crc16", "CRC-16 mismatch", (7 + payload_len))
+            }
+            if n > crc16_total {
+                diags = append_diag(diags, Severity.warning, "trailing_bytes", "trailing bytes after CRC-16", (10 + payload_len))
+            }
+        } else {
+            // Frame length doesn't match either format (n < checksum_total was already caught above)
+            cs = 0
+            cs_valid = false
+            diags = append_diag(diags, Severity.error, "frame_length", "frame length does not match checksum or CRC-16 format", n)
+        }
+
+        is_control := payload_len == 0
+        if is_control {
+            body := FrameBody.control(ControlFrame{ raw: hex_str, length: l_field, control: control, address: address, ci: ci })
+            return Frame{ kind: FrameKind.control, body: body, raw: hex_str, checksum: cs, checksum_valid: cs_valid, diagnostics: diags }
+        } else {
+            body := FrameBody.long(LongFrame{ raw: hex_str, length: l_field, control: control, address: address, ci: ci, payload: hex.encode(payload) })
+            return Frame{ kind: FrameKind.long, body: body, raw: hex_str, checksum: cs, checksum_valid: cs_valid, diagnostics: diags }
+        }
+    }
+
+    diags = append_diag(diags, Severity.error, "unknown_frame", "unknown frame start byte", 0)
+    return Frame{ kind: FrameKind.unknown, body: null, raw: hex_str, checksum: null, checksum_valid: null, diagnostics: diags }
+}
+
+func append_diag(diags []Diagnostic, sev Severity, code string, msg string, offset ?int) []Diagnostic {
+    return std.core.append(diags, Diagnostic{ severity: sev, code: code, msg: msg, offset: offset })
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// DIF parser
+// ════════════════════════════════════════════════════════════════════════
+
+pub func dif_encoding_from_nibble(nibble int) DifEncodingEntry {
+    if nibble == 0x00 { return DifEncodingEntry{ encoding: DataEncoding.no_data, length: 0 } }
+    if nibble >= 0x01 and nibble <= 0x04 {
+        return DifEncodingEntry{ encoding: DataEncoding.integer, length: nibble }
+    }
+    if nibble == 0x05 { return DifEncodingEntry{ encoding: DataEncoding.real, length: 4 } }
+    if nibble == 0x06 { return DifEncodingEntry{ encoding: DataEncoding.integer, length: 6 } }
+    if nibble == 0x07 { return DifEncodingEntry{ encoding: DataEncoding.integer, length: 8 } }
+    if nibble == 0x08 { return DifEncodingEntry{ encoding: DataEncoding.no_data, length: 0 } }
+    if nibble >= 0x09 and nibble <= 0x0C {
+        return DifEncodingEntry{ encoding: DataEncoding.bcd, length: nibble - 0x08 }
+    }
+    if nibble == 0x0D { return DifEncodingEntry{ encoding: DataEncoding.variable_length, length: null } }
+    if nibble == 0x0E { return DifEncodingEntry{ encoding: DataEncoding.bcd, length: 6 } }
+    return DifEncodingEntry{ encoding: DataEncoding.special_function, length: 0 }
+}
+
+pub func dif_function_type(val int) FunctionType {
+    bits := (val >> 4) & 0x03
+    if bits == 0 { return FunctionType.instantaneous }
+    if bits == 1 { return FunctionType.maximum }
+    if bits == 2 { return FunctionType.minimum }
+    if bits == 3 { return FunctionType.error_state }
+    return FunctionType.unknown
+}
+
+pub func parse_dif(data string, offset int) (DataInformation, int, ?string) {
+    n := b.len(data)
+    if offset >= n {
+        var di DataInformation
+        return di, 0, "offset beyond data"
+    }
+
+    dif_byte := b.at(data, offset)
+    low_nibble := dif_byte & 0x0F
+    ext_bytes := []
+    var err ?string = null
+
+    off := offset + 1
+    cur := dif_byte
+    for (cur & 0x80) != 0 {
+        if off >= n {
+            err = "DIFE chain truncated"
+            break
+        }
+        dife := b.at(data, off)
+        ext_bytes = std.core.append(ext_bytes, dife)
+        off = off + 1
+        if (dife & 0x80) == 0 { break }
+        cur = dife
+        if std.core.len(ext_bytes) >= MAX_VIFES {
+            err = "too many DIFE bytes"
+            break
+        }
+    }
+
+    entry := dif_encoding_from_nibble(low_nibble)
+
+    // Decode storage number from DIF bit 6 + DIFE nibbles
+    storage := (dif_byte >> 6) & 0x01
+    for i := 0; i < std.core.len(ext_bytes); i++ {
+        storage = storage | ((ext_bytes[i] & 0x0F) << (1 + 4 * i))
+    }
+
+    // Decode tariff from DIFE bits 4-5
+    tariff := 0
+    for i := 0; i < std.core.len(ext_bytes); i++ {
+        tariff = tariff | (((ext_bytes[i] >> 4) & 0x03) << (2 * i))
+    }
+
+    // Decode subunit from DIFE bit 6
+    subunit := 0
+    for i := 0; i < std.core.len(ext_bytes); i++ {
+        subunit = subunit | (((ext_bytes[i] >> 6) & 0x01) << i)
+    }
+
+    raw_bytes := off - offset
+    raw := bytes_slice(data, offset, raw_bytes)
+
+    di := DataInformation{
+        raw:             hex.encode(raw),
+        data_encoding:   entry.encoding,
+        data_length:     entry.length,
+        function:        dif_function_type(dif_byte),
+        storage_number:  storage,
+        tariff:          tariff,
+        subunit:         subunit,
+        extension_bytes: hex.encode(b.pack(ext_bytes)),
+    }
+
+    return di, raw_bytes, err
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// VIF parser
+// ════════════════════════════════════════════════════════════════════════
+
+pub func get_vif_range(byte_val int) ?VifRangeEntry {
+    bv := byte_val & 0x7F
+    if bv >= 0x00 and bv <= 0x07 { return VifRangeEntry{ min: 0x00, max: 0x07, name: "energy", symbol: "Wh", kind: "energy", shift: -3 } }
+    if bv >= 0x08 and bv <= 0x0F { return VifRangeEntry{ min: 0x08, max: 0x0F, name: "energy", symbol: "J", kind: "energy", shift: 0 } }
+    if bv >= 0x10 and bv <= 0x17 { return VifRangeEntry{ min: 0x10, max: 0x17, name: "volume", symbol: "m^3", kind: "volume", shift: -6 } }
+    if bv >= 0x18 and bv <= 0x1F { return VifRangeEntry{ min: 0x18, max: 0x1F, name: "mass", symbol: "kg", kind: "mass", shift: -3 } }
+    if bv >= 0x20 and bv <= 0x23 { return VifRangeEntry{ min: 0x20, max: 0x23, name: "on_time", symbol: "s", kind: "on_time", shift: 99 } }
+    if bv >= 0x24 and bv <= 0x27 { return VifRangeEntry{ min: 0x24, max: 0x27, name: "operating_time", symbol: "s", kind: "operating_time", shift: 99 } }
+    if bv >= 0x28 and bv <= 0x2F { return VifRangeEntry{ min: 0x28, max: 0x2F, name: "power", symbol: "W", kind: "power", shift: -3 } }
+    if bv >= 0x30 and bv <= 0x37 { return VifRangeEntry{ min: 0x30, max: 0x37, name: "power", symbol: "J/h", kind: "power", shift: 0 } }
+    if bv >= 0x38 and bv <= 0x3F { return VifRangeEntry{ min: 0x38, max: 0x3F, name: "volume_flow", symbol: "m^3/h", kind: "volume_flow", shift: -6 } }
+    if bv >= 0x40 and bv <= 0x47 { return VifRangeEntry{ min: 0x40, max: 0x47, name: "volume_flow", symbol: "m^3/min", kind: "volume_flow", shift: -7 } }
+    if bv >= 0x48 and bv <= 0x4F { return VifRangeEntry{ min: 0x48, max: 0x4F, name: "volume_flow", symbol: "m^3/s", kind: "volume_flow", shift: -9 } }
+    if bv >= 0x50 and bv <= 0x57 { return VifRangeEntry{ min: 0x50, max: 0x57, name: "mass_flow", symbol: "kg/h", kind: "mass_flow", shift: -3 } }
+    if bv >= 0x58 and bv <= 0x5B { return VifRangeEntry{ min: 0x58, max: 0x5B, name: "flow_temperature", symbol: "degC", kind: "flow_temperature", shift: -3 } }
+    if bv >= 0x5C and bv <= 0x5F { return VifRangeEntry{ min: 0x5C, max: 0x5F, name: "return_temperature", symbol: "degC", kind: "return_temperature", shift: -3 } }
+    if bv >= 0x60 and bv <= 0x63 { return VifRangeEntry{ min: 0x60, max: 0x63, name: "temperature_difference", symbol: "K", kind: "temperature_difference", shift: -3 } }
+    if bv >= 0x64 and bv <= 0x67 { return VifRangeEntry{ min: 0x64, max: 0x67, name: "external_temperature", symbol: "degC", kind: "external_temperature", shift: -3 } }
+    if bv >= 0x68 and bv <= 0x6B { return VifRangeEntry{ min: 0x68, max: 0x6B, name: "pressure", symbol: "bar", kind: "pressure", shift: -3 } }
+    if bv == 0x6C { return VifRangeEntry{ min: 0x6C, max: 0x6C, name: "date", symbol: "", kind: "date", shift: 0 } }
+    if bv == 0x6D { return VifRangeEntry{ min: 0x6D, max: 0x6D, name: "datetime", symbol: "", kind: "datetime", shift: 0 } }
+    if bv == 0x6E { return VifRangeEntry{ min: 0x6E, max: 0x6E, name: "heat_cost_allocator", symbol: "", kind: "heat_cost_allocator", shift: 0 } }
+    if bv >= 0x70 and bv <= 0x73 { return VifRangeEntry{ min: 0x70, max: 0x73, name: "average_duration", symbol: "s", kind: "average_duration", shift: 99 } }
+    if bv == 0x74 { return VifRangeEntry{ min: 0x74, max: 0x74, name: "actuality_duration", symbol: "s", kind: "actuality_duration", shift: 0 } }
+    if bv == 0x75 { return VifRangeEntry{ min: 0x75, max: 0x75, name: "manufacturer", symbol: "", kind: "manufacturer", shift: 0 } }
+    if bv == 0x76 { return VifRangeEntry{ min: 0x76, max: 0x76, name: "enhanced_identification", symbol: "", kind: "enhanced_identification", shift: 0 } }
+    if bv == 0x77 { return VifRangeEntry{ min: 0x77, max: 0x77, name: "bus_address", symbol: "", kind: "bus_address", shift: 0 } }
+    if bv == 0x78 { return VifRangeEntry{ min: 0x78, max: 0x78, name: "fabrication_number", symbol: "", kind: "fabrication_number", shift: 0 } }
+    if bv == 0x79 { return VifRangeEntry{ min: 0x79, max: 0x79, name: "enhanced_identification", symbol: "", kind: "enhanced_identification", shift: 0 } }
+    if bv == 0x7A { return VifRangeEntry{ min: 0x7A, max: 0x7A, name: "bus_address", symbol: "", kind: "bus_address", shift: 0 } }
+    return null
+}
+
+func decode_base_vif(base int) (Unit, string, int, string) {
+    entry := get_vif_range(base)
+    if entry == null {
+        shift := 0
+        if base == 0x7C {
+            return Unit{ name: "custom_vif", symbol: "" }, "custom_vif", 0, ""
+        }
+        if base == 0x7E {
+            return Unit{ name: "any_vif", symbol: "" }, "any_vif", 0, ""
+        }
+        if base == 0x7F {
+            return Unit{ name: "manufacturer_specific", symbol: "" }, "manufacturer_specific", 0, ""
+        }
+        if base == 0x6F {
+            return Unit{ name: "reserved", symbol: "" }, "reserved", 0, ""
+        }
+        return Unit{ name: "unknown", symbol: "" }, "unknown", 0, "unknown_base_vif"
+    }
+
+    range_shift := entry.shift
+    var shift int
+    if range_shift == 99 {
+        // Time-based: use time multiplier
+        sel := base & 0x03
+        tm := time_multiplier_value(sel)
+        return Unit{ name: entry.name, symbol: entry.symbol }, entry.kind, tm, ""
+    }
+
+    // Low nibble (bits 0-2) encodes sub-unit shift only for VIFs 0x00-0x6B.
+    // Higher VIFs (date, identifier, etc.) use the full byte as type.
+    if base <= 0x6B {
+        shift = range_shift + (base & 0x07)
+    } else {
+        shift = range_shift
+    }
+    return Unit{ name: entry.name, symbol: entry.symbol }, entry.kind, shift, ""
+}
+
+func decode_main_extension_vif(ext_bytes []int) (Unit, string, int, string) {
+    n := std.core.len(ext_bytes)
+    if n == 0 { return Unit{ name: "", symbol: "" }, "extension", 0, "missing_vife" }
+
+    first := ext_bytes[0] & 0x7F
+
+    // Second-level extension (0xFD 0x7D ...)
+    if first == 0x7D and n > 1 {
+        second := ext_bytes[1] & 0x7F
+        if second == 0x00 { return Unit{ name: "currently_selected_application", symbol: "" }, "currently_selected_application", 0, "second_level_extension_vif" }
+        if second == 0x02 { return Unit{ name: "remaining_battery_lifetime", symbol: "month" }, "remaining_battery_lifetime", 0, "second_level_extension_vif" }
+        if second == 0x03 { return Unit{ name: "remaining_battery_lifetime", symbol: "year" }, "remaining_battery_lifetime", 0, "second_level_extension_vif" }
+        return Unit{ name: "reserved", symbol: "" }, "reserved_second_level_extension", 0, "reserved_second_level_extension_vif"
+    }
+
+    // Currency credit/debit
+    if first >= 0x00 and first <= 0x03 {
+        return Unit{ name: "currency_credit", symbol: "currency" }, "currency_credit", (first - 3), "main_extension_vif"
+    }
+    if first >= 0x04 and first <= 0x07 {
+        return Unit{ name: "currency_debit", symbol: "currency" }, "currency_debit", ((first & 0x03) - 3), "main_extension_vif"
+    }
+
+    // Storage interval (0x24-0x27) time-based
+    if first >= 0x24 and first <= 0x27 {
+        tm := time_multiplier_value(first & 0x03)
+        return Unit{ name: "storage_interval", symbol: "s" }, "storage_interval", tm, "main_extension_vif"
+    }
+
+    // Duration since last readout (0x2C-0x2F)
+    if first >= 0x2C and first <= 0x2F {
+        tm := time_multiplier_value(first & 0x03)
+        return Unit{ name: "duration_since_last_readout", symbol: "s" }, "duration_since_last_readout", tm, "main_extension_vif"
+    }
+
+    // Tariff duration (0x31-0x33)
+    if first >= 0x31 and first <= 0x33 {
+        tm := time_multiplier_value(first & 0x03)
+        return Unit{ name: "tariff_duration", symbol: "s" }, "tariff_duration", tm, "main_extension_vif"
+    }
+
+    // Tariff period (0x34-0x37) time-based
+    if first >= 0x34 and first <= 0x37 {
+        tm := time_multiplier_value(first & 0x03)
+        return Unit{ name: "tariff_period", symbol: "s" }, "tariff_period", tm, "main_extension_vif"
+    }
+
+    // Nominal transmission period (0x3C-0x3F)
+    if first >= 0x3C and first <= 0x3F {
+        tm := time_multiplier_value(first & 0x03)
+        return Unit{ name: "nominal_transmission_period", symbol: "s" }, "nominal_transmission_period", tm, "main_extension_vif"
+    }
+
+    // Voltage (0x40-0x4F)
+    if first >= 0x40 and first <= 0x4F {
+        exp := (first & 0x0F) - 9
+        return Unit{ name: "voltage", symbol: "V" }, "voltage", exp, "main_extension_vif"
+    }
+
+    // Current (0x50-0x5F)
+    if first >= 0x50 and first <= 0x5F {
+        exp := (first & 0x0F) - 12
+        return Unit{ name: "current", symbol: "A" }, "current", exp, "main_extension_vif"
+    }
+
+    // Duration since last cumulation (0x68-0x6B)
+    if first >= 0x68 and first <= 0x6B {
+        tm := long_duration_multiplier_value(first & 0x03)
+        return Unit{ name: "duration_since_last_cumulation", symbol: "" }, "duration_since_last_cumulation", tm, "main_extension_vif"
+    }
+
+    // Battery operating time (0x6C-0x6F)
+    if first >= 0x6C and first <= 0x6F {
+        tm := long_duration_multiplier_value(first & 0x03)
+        return Unit{ name: "battery_operating_time", symbol: "" }, "battery_operating_time", tm, "main_extension_vif"
+    }
+
+    // Explicit tables
+    if first == 0x08 { return Unit{ name: "unique_message_identification", symbol: "" }, "unique_message_identification", 0, "main_extension_vif" }
+    if first == 0x09 { return Unit{ name: "device_type", symbol: "" }, "device_type", 0, "main_extension_vif" }
+    if first == 0x0A { return Unit{ name: "manufacturer", symbol: "" }, "manufacturer", 0, "main_extension_vif" }
+    if first == 0x0B { return Unit{ name: "parameter_set_identification", symbol: "" }, "parameter_set_identification", 0, "main_extension_vif" }
+    if first == 0x0C { return Unit{ name: "model_version", symbol: "" }, "model_version", 0, "main_extension_vif" }
+    if first == 0x0D { return Unit{ name: "hardware_version_number", symbol: "" }, "hardware_version_number", 0, "main_extension_vif" }
+    if first == 0x0E { return Unit{ name: "metrology_firmware_version_number", symbol: "" }, "metrology_firmware_version_number", 0, "main_extension_vif" }
+    if first == 0x0F { return Unit{ name: "software_version_number", symbol: "" }, "software_version_number", 0, "main_extension_vif" }
+    if first == 0x10 { return Unit{ name: "customer_location", symbol: "" }, "customer_location", 0, "main_extension_vif" }
+    if first == 0x11 { return Unit{ name: "customer", symbol: "" }, "customer", 0, "main_extension_vif" }
+    if first == 0x12 { return Unit{ name: "access_code_user", symbol: "" }, "access_code_user", 0, "main_extension_vif" }
+    if first == 0x13 { return Unit{ name: "access_code_operator", symbol: "" }, "access_code_operator", 0, "main_extension_vif" }
+    if first == 0x14 { return Unit{ name: "access_code_system_operator", symbol: "" }, "access_code_system_operator", 0, "main_extension_vif" }
+    if first == 0x15 { return Unit{ name: "access_code_developer", symbol: "" }, "access_code_developer", 0, "main_extension_vif" }
+    if first == 0x16 { return Unit{ name: "password", symbol: "" }, "password", 0, "main_extension_vif" }
+    if first == 0x17 { return Unit{ name: "error_flags", symbol: "" }, "error_flags", 0, "main_extension_vif" }
+    if first == 0x18 { return Unit{ name: "error_mask", symbol: "" }, "error_mask", 0, "main_extension_vif" }
+    if first == 0x19 { return Unit{ name: "security_key", symbol: "" }, "security_key", 0, "main_extension_vif" }
+    if first == 0x1A { return Unit{ name: "digital_output", symbol: "" }, "digital_output", 0, "main_extension_vif" }
+    if first == 0x1B { return Unit{ name: "digital_input", symbol: "" }, "digital_input", 0, "main_extension_vif" }
+    if first == 0x1C { return Unit{ name: "baud_rate", symbol: "baud" }, "baud_rate", 0, "main_extension_vif" }
+    if first == 0x1D { return Unit{ name: "response_delay_time", symbol: "bit-times" }, "response_delay_time", 0, "main_extension_vif" }
+    if first == 0x1E { return Unit{ name: "retry", symbol: "" }, "retry", 0, "main_extension_vif" }
+    if first == 0x1F { return Unit{ name: "remote_control", symbol: "" }, "remote_control", 0, "main_extension_vif" }
+    if first == 0x20 { return Unit{ name: "first_storage_number", symbol: "" }, "first_storage_number", 0, "main_extension_vif" }
+    if first == 0x21 { return Unit{ name: "last_storage_number", symbol: "" }, "last_storage_number", 0, "main_extension_vif" }
+    if first == 0x22 { return Unit{ name: "size_of_storage_block", symbol: "" }, "size_of_storage_block", 0, "main_extension_vif" }
+    if first == 0x23 { return Unit{ name: "tariff_subunit_descriptor", symbol: "" }, "tariff_subunit_descriptor", 0, "main_extension_vif" }
+    if first == 0x28 { return Unit{ name: "storage_interval", symbol: "month" }, "storage_interval", 0, "main_extension_vif" }
+    if first == 0x29 { return Unit{ name: "storage_interval", symbol: "year" }, "storage_interval", 0, "main_extension_vif" }
+    if first == 0x2A { return Unit{ name: "operator_specific_data", symbol: "" }, "operator_specific_data", 0, "main_extension_vif" }
+    if first == 0x2B { return Unit{ name: "time_point_second", symbol: "s" }, "time_point_second", 0, "main_extension_vif" }
+    if first == 0x30 { return Unit{ name: "tariff_start_datetime", symbol: "" }, "tariff_start_datetime", 0, "main_extension_vif" }
+    if first == 0x38 { return Unit{ name: "tariff_period", symbol: "month" }, "tariff_period", 0, "main_extension_vif" }
+    if first == 0x39 { return Unit{ name: "tariff_period", symbol: "year" }, "tariff_period", 0, "main_extension_vif" }
+    if first == 0x3A { return Unit{ name: "dimensionless", symbol: "" }, "dimensionless", 0, "main_extension_vif" }
+    if first == 0x3B { return Unit{ name: "wireless_mbus_data_container", symbol: "" }, "wireless_mbus_data_container", 0, "main_extension_vif" }
+    if first == 0x60 { return Unit{ name: "reset_counter", symbol: "" }, "reset_counter", 0, "main_extension_vif" }
+    if first == 0x61 { return Unit{ name: "cumulation_counter", symbol: "" }, "cumulation_counter", 0, "main_extension_vif" }
+    if first == 0x62 { return Unit{ name: "control_signal", symbol: "" }, "control_signal", 0, "main_extension_vif" }
+    if first == 0x63 { return Unit{ name: "day_of_week", symbol: "" }, "day_of_week", 0, "main_extension_vif" }
+    if first == 0x64 { return Unit{ name: "week_number", symbol: "" }, "week_number", 0, "main_extension_vif" }
+    if first == 0x65 { return Unit{ name: "time_point_of_day_change", symbol: "" }, "time_point_of_day_change", 0, "main_extension_vif" }
+    if first == 0x66 { return Unit{ name: "state_of_parameter_activation", symbol: "" }, "state_of_parameter_activation", 0, "main_extension_vif" }
+    if first == 0x67 { return Unit{ name: "special_supplier_information", symbol: "" }, "special_supplier_information", 0, "main_extension_vif" }
+    if first == 0x70 { return Unit{ name: "battery_change_datetime", symbol: "" }, "battery_change_datetime", 0, "main_extension_vif" }
+    if first == 0x71 { return Unit{ name: "dimensionless", symbol: "" }, "dimensionless", 0, "main_extension_vif" }
+    if first == 0x72 { return Unit{ name: "daylight_savings", symbol: "" }, "daylight_savings", 0, "main_extension_vif" }
+    if first == 0x73 { return Unit{ name: "listening_window_management", symbol: "" }, "listening_window_management", 0, "main_extension_vif" }
+    if first == 0x74 { return Unit{ name: "remaining_battery_lifetime", symbol: "days" }, "remaining_battery_lifetime", 0, "main_extension_vif" }
+    if first == 0x75 { return Unit{ name: "meter_stop_count", symbol: "" }, "meter_stop_count", 0, "main_extension_vif" }
+    if first == 0x76 { return Unit{ name: "manufacturer_specific_protocol_data_container", symbol: "" }, "manufacturer_specific_protocol_data_container", 0, "main_extension_vif" }
+
+    if first == 0x7D {
+        return Unit{ name: "second_level_extension", symbol: "" }, "second_level_extension", 0, "main_extension_vif"
+    }
+
+    return Unit{ name: "reserved", symbol: "" }, "reserved_extension", 0, "reserved_main_extension_vif"
+}
+
+func decode_alternate_extension_vif(ext_bytes []int) (Unit, string, int, string) {
+    n := std.core.len(ext_bytes)
+    if n == 0 { return Unit{ name: "", symbol: "" }, "extension", 0, "missing_vife" }
+
+    first := ext_bytes[0] & 0x7F
+
+    if first >= 0x00 and first <= 0x01 {
+        return Unit{ name: "energy", symbol: "MWh" }, "energy", (first & 0x01) - 1, "alternate_extension_vif"
+    }
+    if first >= 0x02 and first <= 0x03 {
+        return Unit{ name: "reactive_energy", symbol: "kvarh" }, "reactive_energy", first & 0x01, "alternate_extension_vif"
+    }
+    if first >= 0x04 and first <= 0x05 {
+        return Unit{ name: "apparent_energy", symbol: "kVAh" }, "apparent_energy", first & 0x01, "alternate_extension_vif"
+    }
+    if first >= 0x08 and first <= 0x09 {
+        return Unit{ name: "energy", symbol: "GJ" }, "energy", (first & 0x01) - 1, "alternate_extension_vif"
+    }
+    if first >= 0x0C and first <= 0x0F {
+        return Unit{ name: "energy", symbol: "MCal" }, "energy", (first & 0x03) - 1, "alternate_extension_vif"
+    }
+    if first >= 0x10 and first <= 0x11 {
+        return Unit{ name: "volume", symbol: "m^3" }, "volume", (first & 0x01) + 2, "alternate_extension_vif"
+    }
+    if first >= 0x14 and first <= 0x17 {
+        return Unit{ name: "reactive_power", symbol: "kVAR" }, "reactive_power", (first & 0x03) - 3, "alternate_extension_vif"
+    }
+    if first >= 0x18 and first <= 0x19 {
+        return Unit{ name: "mass", symbol: "t" }, "mass", (first & 0x01) + 2, "alternate_extension_vif"
+    }
+    if first >= 0x1A and first <= 0x1B {
+        return Unit{ name: "relative_humidity", symbol: "%" }, "relative_humidity", (first & 0x01) - 1, "alternate_extension_vif"
+    }
+    if first == 0x20 {
+        return Unit{ name: "volume", symbol: "ft^3" }, "volume", 0, "alternate_extension_vif"
+    }
+    if first == 0x21 {
+        return Unit{ name: "volume", symbol: "ft^3" }, "volume", -1, "alternate_extension_vif"
+    }
+    if first >= 0x28 and first <= 0x29 {
+        return Unit{ name: "power", symbol: "MW" }, "power", (first & 0x01) - 1, "alternate_extension_vif"
+    }
+    if first == 0x2A {
+        return Unit{ name: "phase_u_u", symbol: "deg" }, "phase_u_u", -1, "alternate_extension_vif"
+    }
+    if first == 0x2B {
+        return Unit{ name: "phase_u_i", symbol: "deg" }, "phase_u_i", -1, "alternate_extension_vif"
+    }
+    if first >= 0x2C and first <= 0x2F {
+        return Unit{ name: "frequency", symbol: "Hz" }, "frequency", (first & 0x03) - 3, "alternate_extension_vif"
+    }
+    if first >= 0x30 and first <= 0x31 {
+        return Unit{ name: "power", symbol: "GJ/h" }, "power", (first & 0x01) - 1, "alternate_extension_vif"
+    }
+    if first >= 0x34 and first <= 0x37 {
+        return Unit{ name: "apparent_power", symbol: "kVA" }, "apparent_power", (first & 0x03) - 3, "alternate_extension_vif"
+    }
+    if first >= 0x74 and first <= 0x77 {
+        return Unit{ name: "cold_warm_temperature_limit", symbol: "degC" }, "cold_warm_temperature_limit", (first & 0x03) - 3, "alternate_extension_vif"
+    }
+    if first >= 0x78 and first <= 0x7F {
+        return Unit{ name: "cumulative_maximum_active_power", symbol: "W" }, "cumulative_maximum_active_power", (first & 0x07) - 3, "alternate_extension_vif"
+    }
+
+    return Unit{ name: "reserved", symbol: "" }, "reserved_alternate_extension", 0, "reserved_alternate_extension_vif"
+}
+
+func decode_record_error_vife(code int) ?string {
+    if code == 0x00 { return "none" }
+    if code == 0x01 { return "too_many_difes" }
+    if code == 0x02 { return "storage_number_not_implemented" }
+    if code == 0x03 { return "unit_number_not_implemented" }
+    if code == 0x04 { return "tariff_number_not_implemented" }
+    if code == 0x05 { return "function_not_implemented" }
+    if code == 0x06 { return "data_class_not_implemented" }
+    if code == 0x07 { return "data_size_not_implemented" }
+    if code == 0x0B { return "too_many_vifes" }
+    if code == 0x0C { return "illegal_vif_group" }
+    if code == 0x0D { return "illegal_vif_exponent" }
+    if code == 0x0E { return "vif_dif_mismatch" }
+    if code == 0x0F { return "unimplemented_action" }
+    if code == 0x15 { return "no_data_available" }
+    if code == 0x16 { return "data_overflow" }
+    if code == 0x17 { return "data_underflow" }
+    if code == 0x18 { return "data_error" }
+    if code == 0x1C { return "premature_end_of_record" }
+    return null
+}
+
+func apply_record_error_enhancement(enhancement string, ext_bytes []int) string {
+    for i := 0; i < std.core.len(ext_bytes); i++ {
+        err_name := decode_record_error_vife(ext_bytes[i] & 0x7F)
+        if err_name != null {
+            return "record_error_" + err_name
+        }
+    }
+    return enhancement
+}
+
+pub func parse_vif(data string, offset int) (ValueInformation, int, ?string) {
+    n := b.len(data)
+    if offset >= n {
+        var vi ValueInformation
+        return vi, 0, "offset beyond data"
+    }
+
+    vif_byte := b.at(data, offset)
+    base_vif := vif_byte & 0x7F
+    ext_bytes := []
+    var err ?string = null
+    off := offset + 1
+
+    // Parse extension chain if extension bit is set
+    has_ext := (vif_byte & VIF_EXTENSION) != 0
+    if has_ext {
+        cur := vif_byte
+        for (cur & VIF_EXTENSION) != 0 {
+            if off >= n {
+                err = "VIFE chain truncated"
+                break
+            }
+            vife := b.at(data, off)
+            ext_bytes = std.core.append(ext_bytes, vife)
+            off = off + 1
+            if (vife & VIF_EXTENSION) == 0 { break }
+            cur = vife
+            if std.core.len(ext_bytes) >= MAX_VIFES {
+                err = "too many VIFE bytes"
+                break
+            }
+        }
+    }
+
+    var unit Unit
+    var kind string
+    var multiplier int
+    var enhancement string
+
+    if base_vif == 0x7C and not has_ext {
+        // Custom VIF: length-prefixed text
+        if off >= n {
+            err = "custom VIF length byte missing"
+            var ve ValueInformation
+            return ve, 0, err
+        }
+        text_len := b.at(data, off)
+        off = off + 1
+        text_end := off + text_len
+        if text_end > n {
+            err = "custom VIF text truncated"
+            var ve ValueInformation
+            return ve, 0, err
+        }
+        custom_text := bytes_slice(data, off, text_len)
+        off = text_end
+        unit = Unit{ name: custom_text, symbol: "" }
+        kind = "custom_vif"
+        multiplier = 0
+        enhancement = ""
+    } else if vif_byte == VIF_MAIN_EXTENSION {
+        unit, kind, multiplier, enhancement = decode_main_extension_vif(ext_bytes)
+    } else if vif_byte == VIF_ALT_EXTENSION {
+        unit, kind, multiplier, enhancement = decode_alternate_extension_vif(ext_bytes)
+    } else if has_ext {
+        unit, kind, multiplier, enhancement = decode_base_vif(base_vif)
+        if enhancement == "" {
+            enhancement = "vife_extension"
+        }
+        // Record error check on extension bytes
+        enhancement = apply_record_error_enhancement(enhancement, ext_bytes)
+    } else {
+        unit, kind, multiplier, enhancement = decode_base_vif(base_vif)
+    }
+
+    raw_bytes := off - offset
+    vi := ValueInformation{
+        raw:             hex.encode(bytes_slice(data, offset, raw_bytes)),
+        unit:            unit,
+        vif_kind:        kind,
+        multiplier:      multiplier,
+        extension_bytes: hex.encode(b.pack(ext_bytes)),
+        custom_vif:      null,
+        enhancement:     enhancement,
+    }
+
+    return vi, raw_bytes, err
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// Value decoder
+// ════════════════════════════════════════════════════════════════════════
+
+pub func decode_bcd(data string, lsb_order bool, strip_zeros bool) ?string {
+    n := b.len(data)
+    if n == 0 { return null }
+
+    var digits_str string
+    var byte_val int
+    if lsb_order {
+        for i := 0; i < n; i++ {
+            byte_val = b.at(data, n - 1 - i)
+            low := byte_val & 0x0F
+            high := (byte_val >> 4) & 0x0F
+            if low > 9 or high > 9 { return null }
+            digits_str = digits_str + std.conv.to_string(high) + std.conv.to_string(low)
+        }
+    } else {
+        for i := 0; i < n; i++ {
+            byte_val = b.at(data, i)
+            high := (byte_val >> 4) & 0x0F
+            low := byte_val & 0x0F
+            if low > 9 or high > 9 { return null }
+            digits_str = digits_str + std.conv.to_string(high) + std.conv.to_string(low)
+        }
+    }
+
+    if not strip_zeros {
+        return digits_str
+    }
+
+    // Strip leading zeros
+    var stripped string
+    started := false
+    for i := 0; i < std.core.len(digits_str); i++ {
+        ch := digits_str[i]
+        if ch != '0' { started = true }
+        if started { stripped = stripped + ch }
+    }
+    if stripped == "" { stripped = "0" }
+    return stripped
+}
+
+pub func decode_int(data string, lsb_order bool) ?string {
+    n := b.len(data)
+    if n == 0 { return null }
+
+    value := 0
+    if lsb_order {
+        for i := n - 1; i >= 0; i-- {
+            value = (value << 8) | b.at(data, i)
+        }
+    } else {
+        for i := 0; i < n; i++ {
+            value = (value << 8) | b.at(data, i)
+        }
+    }
+
+    // Sign extend for negative values (handle all byte sizes safely)
+    if n < 8 {
+        bit_count := n * 8
+        sign_bit := 1 << (bit_count - 1)
+        if (value & sign_bit) != 0 {
+            mask := (1 << bit_count) - 1
+            value = -(value & mask)
+        }
+    }
+    // For 8-byte values, the value is already the correct signed 64-bit int
+
+    return std.conv.to_string(value)
+}
+
+pub func decode_real(data string) ?string {
+    n := b.len(data)
+    if n < 4 { return null }
+
+    f := b.f32le_at(data, 0)
+    return std.conv.to_string(f)
+}
+
+// apply_decimal_shift applies a power-of-10 multiplier to a numeric string.
+// Positive shift = multiply by 10^shift (append zeros).
+// Negative shift = divide by 10^|shift| (insert decimal point).
+pub func apply_decimal_shift(val_str string, shift int) string {
+    if shift == 0 { return val_str }
+    if shift > 0 {
+        var result string = val_str
+        for i := 0; i < shift; i++ {
+            result = result + "0"
+        }
+        return result
+    }
+
+    // Negative shift: insert decimal point
+    n := std.core.len(val_str)
+    dot_pos := n + shift
+    if dot_pos <= 0 {
+        var result string = "0."
+        for i := 0; i < -dot_pos; i++ {
+            result = result + "0"
+        }
+        return result + val_str
+    }
+
+    // Insert decimal point at dot_pos from left
+    var result string
+    for i := 0; i < n; i++ {
+        if i == dot_pos {
+            result = result + "."
+        }
+        result = result + val_str[i]
+    }
+    return result
+}
+
+pub func decode_variable_length(data string, lsb_order bool) (string, ValueType) {
+    n := b.len(data)
+    if n == 0 { return "", ValueType.none }
+
+    marker := b.at(data, 0)
+    if n < 1 { return "", ValueType.unknown }
+
+    // Compute payload length
+    payload_len := 0
+    if marker <= 0xBF {
+        payload_len = marker
+    } else if marker >= 0xC0 and marker <= 0xCF {
+        payload_len = marker - 0xC0
+    } else if marker >= 0xD0 and marker <= 0xDF {
+        payload_len = marker - 0xD0
+    } else if marker >= 0xE0 and marker <= 0xEF {
+        payload_len = marker - 0xE0
+    } else if marker >= 0xF0 and marker <= 0xF4 {
+        payload_len = 4 * (marker - 0xEC)
+    } else if marker == 0xF5 {
+        payload_len = 48
+    } else if marker == 0xF6 {
+        payload_len = 64
+    }
+
+    end := 1 + payload_len
+    if n < end { return "", ValueType.unknown }
+
+    payload := bytes_slice(data, 1, payload_len)
+
+    if marker <= 0xBF {
+        // Text string
+        text_payload := ""
+        if lsb_order {
+            for i := payload_len; i > 0; i-- {
+                text_payload = text_payload + b.u8(b.at(payload, i - 1))
+            }
+        } else {
+            for i := 0; i < payload_len; i++ {
+                text_payload = text_payload + b.u8(b.at(payload, i))
+            }
+        }
+        return text_payload, ValueType.string
+    }
+
+    if marker >= 0xC0 and marker <= 0xCF {
+        // Positive BCD
+        bcd_val := decode_bcd(payload, true, true)
+        if bcd_val == null { return "", ValueType.unknown }
+        return bcd_val, ValueType.decimal
+    }
+
+    if marker >= 0xD0 and marker <= 0xDF {
+        // Negative BCD
+        bcd_val := decode_bcd(payload, true, true)
+        if bcd_val == null { return "", ValueType.unknown }
+        return "-" + bcd_val, ValueType.decimal
+    }
+
+    // Binary
+    return hex.encode(payload), ValueType.binary
+}
+
+pub func decode_date(data string) ?string {
+    n := b.len(data)
+    if n < 2 { return null }
+
+    raw_val := b.at(data, 0) | (b.at(data, 1) << 8)
+    day := raw_val & 0x1F
+    month := (raw_val >> 8) & 0x0F
+    year_bits := ((raw_val >> 5) & 0x07) | ((raw_val >> 9) & 0x78)
+    year := year_bits + 2000
+
+    if month < 1 or month > 12 { return null }
+    if day < 1 or day > 31 { return null }
+
+    return std.fmt.format("%04d-%02d-%02d", year, month, day)
+}
+
+pub func decode_datetime(data string) ?string {
+    n := b.len(data)
+    if n < 4 { return null }
+
+    minute := b.at(data, 0) & 0x3F
+    hour := b.at(data, 1) & 0x1F
+    day := b.at(data, 2) & 0x1F
+    month := b.at(data, 3) & 0x0F
+    year_bits := ((b.at(data, 2) & 0xE0) >> 5) | ((b.at(data, 3) & 0xF0) >> 1)
+    year := year_bits + 2000
+
+    if month < 1 or month > 12 { return null }
+    if day < 1 or day > 31 { return null }
+    if hour > 23 { return null }
+    if minute > 59 { return null }
+
+    return std.fmt.format("%04d-%02d-%02dT%02d:%02d:00", year, month, day, hour, minute)
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// Record assembly
+// ════════════════════════════════════════════════════════════════════════
+
+pub func decode_record(data string, offset int, lsb_order bool) (DataRecord, int, ?string) {
+    n := b.len(data)
+    if offset >= n {
+        var dr DataRecord
+        return dr, 0, "offset beyond data"
+    }
+
+    // Parse DIF
+    dif_info, dif_consumed, dif_err := parse_dif(data, offset)
+    if dif_err != null {
+        var dr DataRecord
+        return dr, 0, dif_err
+    }
+    vif_offset := offset + dif_consumed
+
+    // Parse VIF
+    vif_info, vif_consumed, vif_err := parse_vif(data, vif_offset)
+    if vif_err != null {
+        var dr DataRecord
+        return dr, 0, vif_err
+    }
+    value_offset := vif_offset + vif_consumed
+
+    // Decode value
+    data_len := dif_info.data_length
+    var decoded_val DecodedValue
+    var value_consumed int
+
+    encoding := dif_info.data_encoding
+
+    if encoding == DataEncoding.no_data or encoding == DataEncoding.special_function {
+        decoded_val = DecodedValue{ raw: "", value: "", val_type: ValueType.none, unit: vif_info.unit, scaled: false }
+        value_consumed = 0
+    } else if encoding == DataEncoding.variable_length {
+        remaining := bytes_slice(data, value_offset, n - value_offset)
+        val_str, val_type := decode_variable_length(remaining, lsb_order)
+        // Compute consumption from LVAR marker
+        value_consumed = 0
+        if b.len(remaining) > 0 {
+            marker := b.at(remaining, 0)
+            if marker <= 0xBF { value_consumed = 1 + marker } else if marker >= 0xC0 and marker <= 0xCF { value_consumed = 1 + marker - 0xC0 } else if marker >= 0xD0 and marker <= 0xDF { value_consumed = 1 + marker - 0xD0 } else if marker >= 0xE0 and marker <= 0xEF { value_consumed = 1 + marker - 0xE0 } else if marker >= 0xF0 and marker <= 0xF4 { value_consumed = 1 + 4 * (marker - 0xEC) } else if marker == 0xF5 { value_consumed = 1 + 48 } else if marker == 0xF6 { value_consumed = 1 + 64 }
+        }
+        decoded_val = DecodedValue{ raw: hex.encode(bytes_slice(data, value_offset, value_consumed)), value: val_str, val_type: val_type, unit: vif_info.unit, scaled: false }
+    } else if data_len != null {
+        if data_len <= 0 {
+            decoded_val = DecodedValue{ raw: "", value: "", val_type: ValueType.none, unit: vif_info.unit, scaled: false }
+            value_consumed = 0
+        } else {
+            value_bytes := bytes_slice(data, value_offset, data_len)
+            value_hex := hex.encode(value_bytes)
+            value_consumed = data_len
+
+            if encoding == DataEncoding.integer {
+                val := decode_int(value_bytes, lsb_order)
+                v := ""
+                if val != null { v = val }
+                decoded_val = DecodedValue{ raw: value_hex, value: v, val_type: ValueType.integer, unit: vif_info.unit, scaled: false }
+            } else if encoding == DataEncoding.bcd {
+                val := decode_bcd(value_bytes, lsb_order, true)
+                v := ""
+                if val != null { v = val }
+                decoded_val = DecodedValue{ raw: value_hex, value: v, val_type: ValueType.decimal, unit: vif_info.unit, scaled: false }
+            } else if encoding == DataEncoding.real {
+                if data_len >= 4 {
+                    val := decode_real(value_bytes)
+                    v := ""
+                    if val != null { v = val }
+                    decoded_val = DecodedValue{ raw: value_hex, value: v, val_type: ValueType.decimal, unit: vif_info.unit, scaled: true }
+                } else {
+                    decoded_val = DecodedValue{ raw: value_hex, value: value_hex, val_type: ValueType.unknown, unit: vif_info.unit, scaled: false }
+                }
+            } else {
+                decoded_val = DecodedValue{ raw: value_hex, value: value_hex, val_type: ValueType.unknown, unit: vif_info.unit, scaled: false }
+            }
+        }
+    } else {
+        decoded_val = DecodedValue{ raw: "", value: "", val_type: ValueType.none, unit: vif_info.unit, scaled: false }
+        value_consumed = 0
+    }
+
+    // Interpret VIF for date/datetime
+    if vif_info.vif_kind == "date" and decoded_val.val_type != ValueType.date {
+        date_val := decode_date(bytes_slice(data, value_offset, value_consumed))
+        if date_val != null {
+            decoded_val = DecodedValue{ raw: decoded_val.raw, value: date_val, val_type: ValueType.date, unit: decoded_val.unit, scaled: false }
+        }
+    }
+    if vif_info.vif_kind == "datetime" and decoded_val.val_type != ValueType.datetime {
+        dt_val := decode_datetime(bytes_slice(data, value_offset, value_consumed))
+        if dt_val != null {
+            decoded_val = DecodedValue{ raw: decoded_val.raw, value: dt_val, val_type: ValueType.datetime, unit: decoded_val.unit, scaled: false }
+        }
+    }
+
+    // Apply VIF multiplier for numeric values
+    if vif_info.multiplier != 0 and decoded_val.val_type != ValueType.none and decoded_val.val_type != ValueType.date and decoded_val.val_type != ValueType.datetime and decoded_val.val_type != ValueType.string and decoded_val.val_type != ValueType.unknown {
+        applied := apply_decimal_shift(decoded_val.value, vif_info.multiplier)
+        decoded_val = DecodedValue{ raw: decoded_val.raw, value: applied, val_type: decoded_val.val_type, unit: decoded_val.unit, scaled: true }
+    }
+
+    total_consumed := dif_consumed + vif_consumed + value_consumed
+
+    // Check if this is a special function (more records follow)
+    low_nibble := b.at(data, offset) & 0x0F
+    is_special := low_nibble == 0x0F
+
+    record := DataRecord{
+        raw:                hex.encode(bytes_slice(data, offset, total_consumed)),
+        dif:                dif_info,
+        vif:                vif_info,
+        value:              decoded_val,
+        function:           dif_info.function,
+        storage_number:     dif_info.storage_number,
+        tariff:             dif_info.tariff,
+        subunit:            dif_info.subunit,
+        more_records_follow: is_special,
+        diagnostics:        [],
+    }
+
+    return record, total_consumed, null
+}
+
+// Decode a format descriptor (DIF+VIF only, no value data)
+func decode_descriptor(data string, offset int) (DataRecord, int, ?string) {
+    n := b.len(data)
+    if offset >= n {
+        return DataRecord{}, 0, "descriptor: offset out of bounds"
+    }
+
+    dif_info, dif_consumed, dif_err := parse_dif(data, offset)
+    if dif_err != null {
+        return DataRecord{}, 0, dif_err
+    }
+
+    vif_offset := offset + dif_consumed
+    vif_info, vif_consumed, vif_err := parse_vif(data, vif_offset)
+    if vif_err != null {
+        return DataRecord{}, 0, vif_err
+    }
+
+    total_consumed := dif_consumed + vif_consumed
+
+    record := DataRecord{
+        raw:                hex.encode(bytes_slice(data, offset, total_consumed)),
+        dif:                dif_info,
+        vif:                vif_info,
+        value:              DecodedValue{ raw: "", value: "", val_type: ValueType.none, unit: vif_info.unit, scaled: false },
+        function:           dif_info.function,
+        storage_number:     dif_info.storage_number,
+        tariff:             dif_info.tariff,
+        subunit:            dif_info.subunit,
+        more_records_follow: false,
+        diagnostics:        [],
+    }
+
+    return record, total_consumed, null
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// Telegram decoder
+// ════════════════════════════════════════════════════════════════════════
+
+pub func decode_variable_header(data string, lsb_order bool) ?VariableDataHeader {
+    if b.len(data) < VARIABLE_DATA_HEADER_LEN { return null }
+
+    // 4-byte BCD identification number (LSB order = byte-reversed)
+    id_bytes := bytes_slice(data, 0, 4)
+    id_str := decode_bcd(id_bytes, true, false)
+    if id_str == null { id_str = "00000000" }
+
+    // 2-byte manufacturer code (3 × 5-bit chars)
+    mfr_raw := b.at(data, 4) | (b.at(data, 5) << 8)
+    c1 := ((mfr_raw >> 10) & 0x1F) + 64
+    c2 := ((mfr_raw >> 5) & 0x1F) + 64
+    c3 := (mfr_raw & 0x1F) + 64
+    mfr := b.u8(c1) + b.u8(c2) + b.u8(c3)
+
+    version := b.at(data, 6)
+    medium := b.at(data, 7)
+    access_num := b.at(data, 8)
+    status := b.at(data, 9)
+    sig_bytes := bytes_slice(data, 10, 2)
+    signature := b.at(sig_bytes, 0) | (b.at(sig_bytes, 1) << 8)
+
+    return VariableDataHeader{
+        identification:  id_str,
+        manufacturer:    mfr,
+        version:         version,
+        medium:          medium,
+        access_number:   access_num,
+        status:          status,
+        signature:       std.conv.to_string(signature),
+    }
+}
+
+// ── Fixed data lookup tables ──────────────────────────────────────────
+
+func fixed_data_medium_name(code int) string {
+    if code == 0x00 { return "other" }
+    if code == 0x01 { return "oil" }
+    if code == 0x02 { return "electricity" }
+    if code == 0x03 { return "gas" }
+    if code == 0x04 { return "heat" }
+    if code == 0x05 { return "steam" }
+    if code == 0x06 { return "hot_water" }
+    if code == 0x07 { return "water" }
+    if code == 0x08 { return "heat_cost_allocator" }
+    if code == 0x09 { return "reserved" }
+    if code == 0x0A { return "gas_mode_2" }
+    if code == 0x0B { return "heat_mode_2" }
+    if code == 0x0C { return "hot_water_mode_2" }
+    if code == 0x0D { return "water_mode_2" }
+    if code == 0x0E { return "heat_cost_allocator_mode_2" }
+    return "reserved"
+}
+
+// shift = -100 means "no multiplier" (null). Other values are power-of-10 shifts.
+func fixed_data_unit_spec(code int) FixedDataUnit {
+    if code == 0x00 { return FixedDataUnit{ code: code, label: "h_m_s", symbol: "", shift: -100 } }
+    if code == 0x01 { return FixedDataUnit{ code: code, label: "d_m_y", symbol: "", shift: -100 } }
+
+    if code >= 0x02 and code <= 0x04 {
+        return FixedDataUnit{ code: code, label: "Wh", symbol: "Wh", shift: (code - 0x02) }
+    }
+    if code >= 0x05 and code <= 0x07 {
+        return FixedDataUnit{ code: code, label: "kWh", symbol: "kWh", shift: (code - 0x05) }
+    }
+    if code >= 0x08 and code <= 0x0A {
+        return FixedDataUnit{ code: code, label: "MWh", symbol: "MWh", shift: (code - 0x08) }
+    }
+
+    if code >= 0x0B and code <= 0x0D {
+        return FixedDataUnit{ code: code, label: "kJ", symbol: "kJ", shift: (code - 0x0B) }
+    }
+    if code >= 0x0E and code <= 0x10 {
+        return FixedDataUnit{ code: code, label: "MJ", symbol: "MJ", shift: (code - 0x0E) }
+    }
+    if code >= 0x11 and code <= 0x13 {
+        return FixedDataUnit{ code: code, label: "GJ", symbol: "GJ", shift: (code - 0x11) }
+    }
+
+    if code >= 0x14 and code <= 0x16 {
+        return FixedDataUnit{ code: code, label: "W", symbol: "W", shift: (code - 0x14) }
+    }
+    if code >= 0x17 and code <= 0x19 {
+        return FixedDataUnit{ code: code, label: "kW", symbol: "kW", shift: (code - 0x17) }
+    }
+    if code >= 0x1A and code <= 0x1C {
+        return FixedDataUnit{ code: code, label: "MW", symbol: "MW", shift: (code - 0x1A) }
+    }
+
+    if code >= 0x1D and code <= 0x1F {
+        return FixedDataUnit{ code: code, label: "kJ_h", symbol: "kJ/h", shift: (code - 0x1D) }
+    }
+    if code >= 0x20 and code <= 0x22 {
+        return FixedDataUnit{ code: code, label: "MJ_h", symbol: "MJ/h", shift: (code - 0x20) }
+    }
+    if code >= 0x23 and code <= 0x25 {
+        return FixedDataUnit{ code: code, label: "GJ_h", symbol: "GJ/h", shift: (code - 0x23) }
+    }
+
+    if code >= 0x26 and code <= 0x28 {
+        return FixedDataUnit{ code: code, label: "ml", symbol: "ml", shift: (code - 0x26) }
+    }
+    if code >= 0x29 and code <= 0x2B {
+        return FixedDataUnit{ code: code, label: "l", symbol: "l", shift: (code - 0x29) }
+    }
+    if code >= 0x2C and code <= 0x2E {
+        return FixedDataUnit{ code: code, label: "m3", symbol: "m^3", shift: (code - 0x2C) }
+    }
+
+    if code >= 0x2F and code <= 0x31 {
+        return FixedDataUnit{ code: code, label: "ml_h", symbol: "ml/h", shift: (code - 0x2F) }
+    }
+    if code >= 0x32 and code <= 0x34 {
+        return FixedDataUnit{ code: code, label: "l_h", symbol: "l/h", shift: (code - 0x32) }
+    }
+    if code >= 0x35 and code <= 0x37 {
+        return FixedDataUnit{ code: code, label: "m3_h", symbol: "m^3/h", shift: (code - 0x35) }
+    }
+
+    if code == 0x38 {
+        return FixedDataUnit{ code: code, label: "degC_0_001", symbol: "degC", shift: -3 }
+    }
+    if code == 0x39 {
+        return FixedDataUnit{ code: code, label: "heat_cost_allocator_units", symbol: "HCA", shift: 0 }
+    }
+    if code >= 0x3A and code <= 0x3D {
+        return FixedDataUnit{ code: code, label: "reserved", symbol: "", shift: -100 }
+    }
+    if code == 0x3E {
+        return FixedDataUnit{ code: code, label: "same_but_historic", symbol: "", shift: -100 }
+    }
+    if code == 0x3F {
+        return FixedDataUnit{ code: code, label: "without_units", symbol: "", shift: -100 }
+    }
+
+    return FixedDataUnit{ code: code, label: "unknown", symbol: "", shift: -100 }
+}
+
+pub func decode_fixed_header(data string, lsb_order bool) ?FixedDataHeader {
+    if b.len(data) < FIXED_DATA_HEADER_LEN { return null }
+
+    id_bytes := bytes_slice(data, 0, 4)
+    id_str := decode_bcd(id_bytes, lsb_order, false)
+    if id_str == null { id_str = "00000000" }
+
+    access_num := b.at(data, 4)
+    status := b.at(data, 5)
+    mu_bytes := bytes_slice(data, 6, 2)
+
+    b1 := b.at(mu_bytes, 0)
+    b2 := b.at(mu_bytes, 1)
+    c1_code := b1 & 0x3F
+    c2_code := b2 & 0x3F
+    medium_code := ((b2 & 0xC0) >> 4) | ((b1 & 0xC0) >> 6)
+
+    mu := FixedDataMediumUnit{
+        raw:            hex.encode(mu_bytes),
+        medium_code:    medium_code,
+        medium:         fixed_data_medium_name(medium_code),
+        counter_1_unit: fixed_data_unit_spec(c1_code),
+        counter_2_unit: fixed_data_unit_spec(c2_code),
+    }
+
+    return FixedDataHeader{
+        identification: id_str,
+        access_number:  access_num,
+        status:         status,
+        medium_unit:    mu,
+    }
+}
+
+pub func decode_records(data string, start_offset int, mode DecodeMode) ([]DataRecord, []Diagnostic, bool) {
+    records := []
+    diags := []
+    n := b.len(data)
+    offset := start_offset
+    more_records := false
+
+    for offset < n {
+        byte_val := b.at(data, offset)
+
+        // Filler byte = end of records
+        if byte_val == FILLER_BYTE {
+            break
+        }
+
+        // Manufacturer-specific data: stop record parsing, preserve remaining payload
+        if byte_val == MANUFACTURER_SPECIFIC or byte_val == MANUFACTURER_SPECIFIC_MORE {
+            more_records = (byte_val == MANUFACTURER_SPECIFIC_MORE)
+            break
+        }
+
+        // Try to decode a record
+        record, consumed, err := decode_record(data, offset, true)
+        if err != null or consumed <= 0 {
+            diags = append_diag(diags, Severity.error, "record_decode_error", "failed to decode record at offset " + std.conv.to_string(offset), offset)
+            if mode == DecodeMode.strict {
+                break
+            }
+            offset = offset + 1
+            continue
+        }
+
+        records = std.core.append(records, record)
+        offset = offset + consumed
+    }
+
+    return records, diags, more_records
+}
+
+pub func decode_telegram(frame Frame) Telegram {
+    body_val := frame.body
+    if body_val == null {
+        d := Diagnostic{ severity: Severity.error, code: "no_frame_body", msg: "frame has no body", offset: null }
+        return Telegram{ kind: ApplicationKind.unknown, body: null, diagnostics: [d] }
+    }
+
+    // Extract LongFrame from FrameBody variant
+    var long_frame ?LongFrame = null
+    switch body_val {
+        case .long as lf { long_frame = lf }
+        default { }
+    }
+
+    if long_frame == null {
+        d := Diagnostic{ severity: Severity.error, code: "not_a_long_frame", msg: "telegram decode requires a long frame", offset: null }
+        return Telegram{ kind: ApplicationKind.none, body: null, diagnostics: [d] }
+    }
+
+    lf := long_frame
+    payload_hex := lf.payload
+    payload := hex_to_binary(payload_hex)
+    if payload == null or b.len(payload) == 0 {
+        d := Diagnostic{ severity: Severity.error, code: "no_payload", msg: "long frame has no payload", offset: null }
+        return Telegram{ kind: ApplicationKind.none, body: null, diagnostics: [d] }
+    }
+
+    ci := lf.ci
+    diags := []
+
+    // Variable data telegrams
+    if ci == CI_VARIABLE_DATA_LSB or ci == CI_VARIABLE_DATA_MSB {
+        lsb := (ci == CI_VARIABLE_DATA_LSB)
+
+        if b.len(payload) < VARIABLE_DATA_HEADER_LEN {
+            diags = append_diag(diags, Severity.error, "truncated_variable_header", "variable data telegram too short for header", null)
+            return Telegram{ kind: ApplicationKind.variable_data, body: null, diagnostics: diags }
+        }
+
+        header := decode_variable_header(payload, lsb)
+        hdr_consumed := VARIABLE_DATA_HEADER_LEN
+        records, rec_diags, more := decode_records(payload, hdr_consumed, DecodeMode.lenient)
+
+        for d in rec_diags {
+            diags = std.core.append(diags, d)
+        }
+
+        if header == null {
+            diags = append_diag(diags, Severity.error, "header_decode_failed", "failed to decode variable data header", null)
+            return Telegram{ kind: ApplicationKind.variable_data, body: null, diagnostics: diags }
+        }
+
+        body := TelegramBody.variable_data(VariableDataTelegram{
+            header: header,
+            records: records,
+            more_records_follow: more,
+        })
+
+        return Telegram{ kind: ApplicationKind.variable_data, body: body, diagnostics: diags }
+    }
+
+    // Fixed data telegrams
+    if ci == CI_FIXED_DATA_LSB or ci == CI_FIXED_DATA_MSB {
+        lsb := (ci == CI_FIXED_DATA_LSB)
+        min_len := FIXED_DATA_HEADER_LEN + 2 * FIXED_DATA_COUNTER_LEN
+
+        if b.len(payload) < min_len {
+            diags = append_diag(diags, Severity.error, "truncated_fixed_data", "fixed data telegram too short", null)
+            return Telegram{ kind: ApplicationKind.fixed_data, body: null, diagnostics: diags }
+        }
+
+        header := decode_fixed_header(payload, lsb)
+        if header == null {
+            diags = append_diag(diags, Severity.error, "header_decode_failed", "failed to decode fixed data header", null)
+            return Telegram{ kind: ApplicationKind.fixed_data, body: null, diagnostics: diags }
+        }
+
+        counter1_bytes := bytes_slice(payload, FIXED_DATA_HEADER_LEN, FIXED_DATA_COUNTER_LEN)
+        counter2_bytes := bytes_slice(payload, FIXED_DATA_HEADER_LEN + FIXED_DATA_COUNTER_LEN, FIXED_DATA_COUNTER_LEN)
+
+        c1_str := decode_bcd(counter1_bytes, lsb, true)
+        c2_str := decode_bcd(counter2_bytes, lsb, true)
+
+        c1v := "0"
+        if c1_str != null { c1v = c1_str }
+        c2v := "0"
+        if c2_str != null { c2v = c2_str }
+
+        // Resolve units from header
+        var c1_unit FixedDataUnit
+        var c2_unit FixedDataUnit
+        if header.medium_unit != null {
+            c1_unit = header.medium_unit.counter_1_unit
+            c2_unit = header.medium_unit.counter_2_unit
+        } else {
+            c1_unit = FixedDataUnit{ code: 0, label: "unknown", symbol: "", shift: -100 }
+            c2_unit = FixedDataUnit{ code: 0, label: "unknown", symbol: "", shift: -100 }
+        }
+
+        // "same_but_historic" uses counter_1's unit for scaling counter_2
+        if c2_unit.label == "same_but_historic" {
+            c2_unit = c1_unit
+        }
+
+        // Apply scaling
+        var c1_scaled string = c1v
+        if c1_unit.shift != -100 {
+            c1_scaled = apply_decimal_shift(c1v, c1_unit.shift)
+        }
+
+        var c2_scaled string = c2v
+        if c2_unit.shift != -100 {
+            c2_scaled = apply_decimal_shift(c2v, c2_unit.shift)
+        }
+
+        c1_val := DecodedValue{
+            raw: hex.encode(counter1_bytes),
+            value: c1_scaled,
+            val_type: ValueType.decimal,
+            unit: Unit{ name: c1_unit.label, symbol: c1_unit.symbol },
+            scaled: c1_unit.shift != -100 and c1_unit.shift != 0,
+        }
+        c2_val := DecodedValue{
+            raw: hex.encode(counter2_bytes),
+            value: c2_scaled,
+            val_type: ValueType.decimal,
+            unit: Unit{ name: c2_unit.label, symbol: c2_unit.symbol },
+            scaled: c2_unit.shift != -100 and c2_unit.shift != 0,
+        }
+
+        // Capture any trailing undecoded data
+        undecoded := ""
+        if b.len(payload) > min_len {
+            undecoded = hex.encode(bytes_slice(payload, min_len, b.len(payload) - min_len))
+        }
+
+        body := TelegramBody.fixed_data(FixedDataTelegram{
+            header: header,
+            counters: [c1_val, c2_val],
+            undecoded_data: undecoded,
+        })
+
+        return Telegram{ kind: ApplicationKind.fixed_data, body: body, diagnostics: diags }
+    }
+
+    // Compact data telegrams
+    if ci == CI_COMPACT_NO_HEADER or ci == CI_COMPACT_SHORT_HDR {
+        payload_len := b.len(payload)
+        if ci == CI_COMPACT_NO_HEADER {
+            // No header: entire payload is compact data
+            if payload_len >= 0 {
+                body := TelegramBody.compact_data(CompactDataTelegram{
+                    format_signature: 0,
+                    full_frame_crc: 0,
+                    compact_data: hex.encode(payload),
+                })
+                diags = append_diag(diags, Severity.warning, "compact_frame", "compact frame requires format template for expansion", null)
+                return Telegram{ kind: ApplicationKind.compact_data, body: body, diagnostics: diags }
+            }
+        }
+        if ci == CI_COMPACT_SHORT_HDR {
+            // Short header: 1 byte signature + 2 byte CRC + data
+            if payload_len >= 3 {
+                fs := b.at(payload, 0)
+                fc := b.at(payload, 1) | (b.at(payload, 2) << 8)
+                cd := ""
+                if payload_len > 3 {
+                    cd = hex.encode(bytes_slice(payload, 3, payload_len - 3))
+                }
+                body := TelegramBody.compact_data(CompactDataTelegram{
+                    format_signature: fs,
+                    full_frame_crc: fc,
+                    compact_data: cd,
+                })
+                diags = append_diag(diags, Severity.warning, "compact_frame", "compact frame requires format template for expansion", null)
+                return Telegram{ kind: ApplicationKind.compact_data, body: body, diagnostics: diags }
+            }
+        }
+        diags = append_diag(diags, Severity.error, "compact_data_too_short", "compact data payload too short", null)
+        return Telegram{ kind: ApplicationKind.compact_data, body: null, diagnostics: diags }
+    }
+
+    // Format data telegrams
+    if ci == CI_FORMAT_NO_HEADER or ci == CI_FORMAT_SHORT_HDR or ci == CI_FORMAT_LONG_HDR {
+        payload_len := b.len(payload)
+        if payload_len < 1 {
+            diags = append_diag(diags, Severity.error, "format_data_too_short", "format data payload too short", null)
+            return Telegram{ kind: ApplicationKind.format_data, body: null, diagnostics: diags }
+        }
+
+        // Determine header size from CI
+        header_skip := 0
+        if ci == CI_FORMAT_SHORT_HDR { header_skip = 1 }
+        if ci == CI_FORMAT_LONG_HDR { header_skip = 2 }
+
+        // Read format signature from header bytes (if any)
+        var fs int = 0
+        if header_skip >= 1 and payload_len >= 1 { fs = b.at(payload, 0) }
+        if header_skip >= 2 and payload_len >= 2 { fs = fs | (b.at(payload, 1) << 8) }
+
+        // Parse DIF/VIF descriptor pairs from remaining payload
+        desc_data := bytes_slice(payload, header_skip, payload_len - header_skip)
+        descriptors := []
+        desc_offset := 0
+        desc_len := b.len(desc_data)
+
+        for desc_offset < desc_len {
+            desc_byte := b.at(desc_data, desc_offset)
+            if desc_byte == FILLER_BYTE { break }
+
+            rec, consumed, err := decode_descriptor(desc_data, desc_offset)
+            if err != null or consumed <= 0 {
+                diags = append_diag(diags, Severity.warning, "descriptor_decode", "failed to decode descriptor at offset " + std.conv.to_string(desc_offset), desc_offset)
+                break
+            }
+
+            descriptors = std.core.append(descriptors, rec)
+            desc_offset = desc_offset + consumed
+        }
+
+        body := TelegramBody.format_data(FormatDataTelegram{
+            format_signature: fs,
+            descriptors: descriptors,
+        })
+        return Telegram{ kind: ApplicationKind.format_data, body: body, diagnostics: diags }
+    }
+
+    diags = append_diag(diags, Severity.error, "unknown_ci", "unknown CI field: " + std.conv.to_string(ci), null)
+    return Telegram{ kind: ApplicationKind.unknown, body: null, diagnostics: diags }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// Public API
+// ════════════════════════════════════════════════════════════════════════
+
+pub func decode(hex_str string) DecodeResult {
+    f := decode_frame(hex_str)
+    all_diags := f.diagnostics
+
+    if f.kind != FrameKind.long {
+        all_diags = std.core.append(all_diags, Diagnostic{ severity: Severity.error, code: "not_a_long_frame", msg: "expected long frame for telegram decode", offset: null })
+        return DecodeResult{
+            ok: false,
+            frame: f,
+            telegram: null,
+            diagnostics: all_diags,
+        }
+    }
+
+    t := decode_telegram(f)
+    for d in t.diagnostics {
+        all_diags = std.core.append(all_diags, d)
+    }
+
+    ok := t.kind != ApplicationKind.unknown and t.body != null
+    return DecodeResult{
+        ok: ok,
+        frame: f,
+        telegram: t,
+        diagnostics: all_diags,
+    }
+}
+
+pub func decode_one(hex_str string) ?Telegram {
+    result := decode(hex_str)
+    if not result.ok { return null }
+    return result.telegram
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// Export / Serialization
+// ════════════════════════════════════════════════════════════════════════
+
+func application_kind_str(k ApplicationKind) string {
+    if k == ApplicationKind.variable_data { return "variable_data" }
+    if k == ApplicationKind.fixed_data { return "fixed_data" }
+    if k == ApplicationKind.compact_data { return "compact_data" }
+    if k == ApplicationKind.format_data { return "format_data" }
+    if k == ApplicationKind.manufacturer_specific { return "manufacturer_specific" }
+    if k == ApplicationKind.encrypted { return "encrypted" }
+    if k == ApplicationKind.unknown { return "unknown" }
+    return "none"
+}
+
+func frame_kind_str(k FrameKind) string {
+    if k == FrameKind.ack { return "ack" }
+    if k == FrameKind.short { return "short" }
+    if k == FrameKind.control { return "control" }
+    if k == FrameKind.long { return "long" }
+    return "unknown"
+}
+
+func severity_str(s Severity) string {
+    if s == Severity.info { return "info" }
+    if s == Severity.warning { return "warning" }
+    if s == Severity.error { return "error" }
+    if s == Severity.fatal { return "fatal" }
+    return "unknown"
+}
+
+func value_type_str(v ValueType) string {
+    if v == ValueType.none { return "none" }
+    if v == ValueType.integer { return "integer" }
+    if v == ValueType.decimal { return "decimal" }
+    if v == ValueType.string { return "string" }
+    if v == ValueType.binary { return "binary" }
+    if v == ValueType.date { return "date" }
+    if v == ValueType.datetime { return "datetime" }
+    return "unknown"
+}
+
+func function_type_str(f FunctionType) string {
+    if f == FunctionType.instantaneous { return "instantaneous" }
+    if f == FunctionType.maximum { return "maximum" }
+    if f == FunctionType.minimum { return "minimum" }
+    if f == FunctionType.error_state { return "error_state" }
+    if f == FunctionType.special_function { return "special_function" }
+    return "unknown"
+}
+
+func json_escape(s string) string {
+    result := ""
+    for i := 0; i < std.core.len(s); i++ {
+        c := s[i]
+        if c == "\"" { result = result + "\\\"" }
+        else if c == "\\" { result = result + "\\\\" }
+        else if c == "\n" { result = result + "\\n" }
+        else if c == "\t" { result = result + "\\t" }
+        else { result = result + c }
+    }
+    return result
+}
+
+func json_s(s string) string {
+    return "\"" + json_escape(s) + "\""
+}
+
+func json_i(i int) string {
+    return std.conv.to_string(i)
+}
+
+func json_b(b bool) string {
+    if b { return "true" }
+    return "false"
+}
+
+func json_kv(key string, value string) string {
+    return json_s(key) + ": " + value
+}
+
+func json_obj(pairs []string) string {
+    result := "{"
+    n := std.core.len(pairs)
+    for i := 0; i < n; i++ {
+        if i > 0 { result = result + ", " }
+        result = result + pairs[i]
+    }
+    return result + "}"
+}
+
+func json_arr(items []string) string {
+    result := "["
+    n := std.core.len(items)
+    for i := 0; i < n; i++ {
+        if i > 0 { result = result + ", " }
+        result = result + items[i]
+    }
+    return result + "]"
+}
+
+func diagnostics_to_json(diags []Diagnostic) string {
+    items := []
+    for d in diags {
+        offset_str := "null"
+        if d.offset != null {
+            offset_str = json_i(d.offset)
+        }
+        pairs := [
+            json_kv("severity", json_s(severity_str(d.severity))),
+            json_kv("code", json_s(d.code)),
+            json_kv("message", json_s(d.msg)),
+            json_kv("offset", offset_str),
+        ]
+        items = std.core.append(items, json_obj(pairs))
+    }
+    return json_arr(items)
+}
+
+func decoded_value_to_json(dv DecodedValue) string {
+    pairs := [
+        json_kv("value", json_s(dv.value)),
+        json_kv("type", json_s(value_type_str(dv.val_type))),
+        json_kv("unit_name", json_s(dv.unit.name)),
+        json_kv("unit_symbol", json_s(dv.unit.symbol)),
+        json_kv("scaled", json_b(dv.scaled)),
+    ]
+    return json_obj(pairs)
+}
+
+func record_to_json(rec DataRecord) string {
+    pairs := [
+        json_kv("vif_kind", json_s(rec.vif.vif_kind)),
+        json_kv("unit_name", json_s(rec.vif.unit.name)),
+        json_kv("unit_symbol", json_s(rec.vif.unit.symbol)),
+        json_kv("multiplier", json_i(rec.vif.multiplier)),
+        json_kv("value", decoded_value_to_json(rec.value)),
+        json_kv("function", json_s(function_type_str(rec.function))),
+        json_kv("storage_number", json_i(rec.storage_number)),
+    ]
+    return json_obj(pairs)
+}
+
+func variable_header_to_json(h VariableDataHeader) string {
+    pairs := [
+        json_kv("identification", json_s(h.identification)),
+        json_kv("manufacturer", json_s(h.manufacturer)),
+        json_kv("version", json_i(h.version)),
+        json_kv("medium", json_i(h.medium)),
+        json_kv("access_number", json_i(h.access_number)),
+        json_kv("status", json_i(h.status)),
+        json_kv("signature", json_s(h.signature)),
+    ]
+    return json_obj(pairs)
+}
+
+func variable_data_to_json(vd VariableDataTelegram) string {
+    rec_items := []
+    for rec in vd.records {
+        rec_items = std.core.append(rec_items, record_to_json(rec))
+    }
+    pairs := [
+        json_kv("header", variable_header_to_json(vd.header)),
+        json_kv("records", json_arr(rec_items)),
+        json_kv("more_records_follow", json_b(vd.more_records_follow)),
+    ]
+    return json_obj(pairs)
+}
+
+func fixed_header_to_json(h FixedDataHeader) string {
+    pairs := [
+        json_kv("identification", json_s(h.identification)),
+        json_kv("access_number", json_i(h.access_number)),
+        json_kv("status", json_i(h.status)),
+    ]
+    if h.medium_unit != null {
+        mu := h.medium_unit
+        mu_pairs := [
+            json_kv("medium", json_s(mu.medium)),
+            json_kv("medium_code", json_i(mu.medium_code)),
+            json_kv("counter_1_label", json_s(mu.counter_1_unit.label)),
+            json_kv("counter_1_symbol", json_s(mu.counter_1_unit.symbol)),
+            json_kv("counter_2_label", json_s(mu.counter_2_unit.label)),
+            json_kv("counter_2_symbol", json_s(mu.counter_2_unit.symbol)),
+        ]
+        pairs = std.core.append(pairs, json_kv("medium_unit", json_obj(mu_pairs)))
+    } else {
+        pairs = std.core.append(pairs, json_kv("medium_unit", "null"))
+    }
+    return json_obj(pairs)
+}
+
+func fixed_data_to_json(fd FixedDataTelegram) string {
+    c_items := []
+    for c in fd.counters {
+        c_items = std.core.append(c_items, decoded_value_to_json(c))
+    }
+    pairs := [
+        json_kv("header", fixed_header_to_json(fd.header)),
+        json_kv("counters", json_arr(c_items)),
+        json_kv("undecoded_data", json_s(fd.undecoded_data)),
+    ]
+    return json_obj(pairs)
+}
+
+pub func telegram_to_json(t Telegram) string {
+    kind_str := application_kind_str(t.kind)
+    body_json := "null"
+    if t.body != null {
+        switch t.body {
+            case .variable_data as vd { body_json = variable_data_to_json(vd) }
+            case .fixed_data as fd { body_json = fixed_data_to_json(fd) }
+            default { }
+        }
+    }
+    pairs := [
+        json_kv("kind", json_s(kind_str)),
+        json_kv("body", body_json),
+        json_kv("diagnostics", diagnostics_to_json(t.diagnostics)),
+    ]
+    return json_obj(pairs)
+}
+
+pub func frame_to_json(f Frame) string {
+    kind_str := frame_kind_str(f.kind)
+    cs_str := "null"
+    if f.checksum != null { cs_str = json_i(f.checksum) }
+    cs_valid_str := "null"
+    if f.checksum_valid != null { cs_valid_str = json_b(f.checksum_valid) }
+    pairs := [
+        json_kv("kind", json_s(kind_str)),
+        json_kv("checksum", cs_str),
+        json_kv("checksum_valid", cs_valid_str),
+        json_kv("diagnostics", diagnostics_to_json(f.diagnostics)),
+    ]
+    return json_obj(pairs)
+}
+
+pub func decode_result_to_json(r DecodeResult) string {
+    ok_str := json_b(r.ok)
+    frame_json := "null"
+    if r.frame != null { frame_json = frame_to_json(r.frame) }
+    tel_json := "null"
+    if r.telegram != null { tel_json = telegram_to_json(r.telegram) }
+    pairs := [
+        json_kv("ok", ok_str),
+        json_kv("frame", frame_json),
+        json_kv("telegram", tel_json),
+        json_kv("diagnostics", diagnostics_to_json(r.diagnostics)),
+    ]
+    return json_obj(pairs)
+}
+
+// ── Flat map export ───────────────────────────────────────────────────
+
+func map_set(m map[string]string, prefix string, key string, value string) map[string]string {
+    full_key := key
+    if prefix != "" { full_key = prefix + "." + key }
+    m[full_key] = value
+    return m
+}
+
+pub func telegram_to_map(t Telegram) map[string]string {
+    result := {}
+    result["kind"] = application_kind_str(t.kind)
+    if t.body != null {
+        switch t.body {
+            case .variable_data as vd {
+                h := vd.header
+                result = map_set(result, "header", "identification", h.identification)
+                result = map_set(result, "header", "manufacturer", h.manufacturer)
+                result = map_set(result, "header", "version", std.conv.to_string(h.version))
+                result = map_set(result, "header", "medium", std.conv.to_string(h.medium))
+                result = map_set(result, "header", "access_number", std.conv.to_string(h.access_number))
+                result = map_set(result, "header", "status", std.conv.to_string(h.status))
+                result = map_set(result, "header", "signature", h.signature)
+                result["more_records_follow"] = std.conv.to_string(vd.more_records_follow)
+                for i := 0; i < std.core.len(vd.records); i++ {
+                    rec := vd.records[i]
+                    prefix := "records." + std.conv.to_string(i)
+                    result = map_set(result, prefix, "vif_kind", rec.vif.vif_kind)
+                    result = map_set(result, prefix, "unit_name", rec.vif.unit.name)
+                    result = map_set(result, prefix, "unit_symbol", rec.vif.unit.symbol)
+                    result = map_set(result, prefix, "value", rec.value.value)
+                    result = map_set(result, prefix, "scaled", json_b(rec.value.scaled))
+                    result = map_set(result, prefix, "function", function_type_str(rec.function))
+                    result = map_set(result, prefix, "storage_number", std.conv.to_string(rec.storage_number))
+                }
+            }
+            case .fixed_data as fd {
+                h := fd.header
+                result = map_set(result, "header", "identification", h.identification)
+                result = map_set(result, "header", "access_number", std.conv.to_string(h.access_number))
+                result = map_set(result, "header", "status", std.conv.to_string(h.status))
+                if h.medium_unit != null {
+                    mu := h.medium_unit
+                    result = map_set(result, "header", "medium", mu.medium)
+                    result = map_set(result, "header", "medium_code", std.conv.to_string(mu.medium_code))
+                    result = map_set(result, "header", "counter_1_label", mu.counter_1_unit.label)
+                    result = map_set(result, "header", "counter_1_symbol", mu.counter_1_unit.symbol)
+                    result = map_set(result, "header", "counter_2_label", mu.counter_2_unit.label)
+                    result = map_set(result, "header", "counter_2_symbol", mu.counter_2_unit.symbol)
+                }
+                for i := 0; i < std.core.len(fd.counters); i++ {
+                    c := fd.counters[i]
+                    prefix := "counters." + std.conv.to_string(i)
+                    result = map_set(result, prefix, "value", c.value)
+                    result = map_set(result, prefix, "unit_name", c.unit.name)
+                    result = map_set(result, prefix, "unit_symbol", c.unit.symbol)
+                    result = map_set(result, prefix, "scaled", json_b(c.scaled))
+                }
+                if fd.undecoded_data != "" {
+                    result["undecoded_data"] = fd.undecoded_data
+                }
+            }
+            default { }
+        }
+    }
+    return result
+}
