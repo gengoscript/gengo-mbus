@@ -11,7 +11,7 @@ hex := std.hex
 // Core types
 // ════════════════════════════════════════════════════════════════════════
 
-pub type DecodeMode enum { strict, lenient, compat }
+pub type DecodeMode enum { strict, lenient }
 
 pub type Severity enum { info, warning, error, fatal }
 
@@ -311,39 +311,8 @@ func hex_to_binary(hex_str string) ?string {
     return hex.decode(clean)
 }
 
-func byte_at(data string, idx int) int {
-    return b.at(data, idx)
-}
-
-func bytes_len(data string) int {
-    return b.len(data)
-}
-
 func bytes_slice(data string, start int, count int) string {
     return b.slice(data, start, start + count)
-}
-
-func bytes_to_ints(data string) []int {
-    return b.unpack(data)
-}
-
-func int_to_hex(val int) string {
-    if val < 0 { val = val & 0xFFFFFFFF }
-    return std.conv.to_string("0x" + std.fmt.format("%X", val))
-}
-
-func nibble_to_int(nibble int) int {
-    return nibble & 0x0F
-}
-
-func power10(exp int) int {
-    if exp == 0 { return 1 }
-    if exp < 0 { return 0 }
-    result := 1
-    for i := 0; i < exp; i++ {
-        result = result * 10
-    }
-    return result
 }
 
 func time_multiplier_value(sel int) int {
@@ -610,7 +579,7 @@ func append_diag(diags []Diagnostic, sev Severity, code string, msg string, offs
 // DIF parser
 // ════════════════════════════════════════════════════════════════════════
 
-pub func dif_encoding_from_nibble(nibble int) DifEncodingEntry {
+func dif_encoding_from_nibble(nibble int) DifEncodingEntry {
     if nibble == 0x00 { return DifEncodingEntry{ encoding: DataEncoding.no_data, length: 0 } }
     if nibble >= 0x01 and nibble <= 0x04 {
         return DifEncodingEntry{ encoding: DataEncoding.integer, length: nibble }
@@ -627,7 +596,7 @@ pub func dif_encoding_from_nibble(nibble int) DifEncodingEntry {
     return DifEncodingEntry{ encoding: DataEncoding.special_function, length: 0 }
 }
 
-pub func dif_function_type(val int) FunctionType {
+func dif_function_type(val int) FunctionType {
     bits := (val >> 4) & 0x03
     if bits == 0 { return FunctionType.instantaneous }
     if bits == 1 { return FunctionType.maximum }
@@ -636,7 +605,7 @@ pub func dif_function_type(val int) FunctionType {
     return FunctionType.unknown
 }
 
-pub func parse_dif(data string, offset int) (DataInformation, int, ?string) {
+func parse_dif(data string, offset int) (DataInformation, int, ?string) {
     n := b.len(data)
     if offset >= n {
         var di DataInformation
@@ -707,7 +676,7 @@ pub func parse_dif(data string, offset int) (DataInformation, int, ?string) {
 // VIF parser
 // ════════════════════════════════════════════════════════════════════════
 
-pub func get_vif_range(byte_val int) ?VifRangeEntry {
+func get_vif_range(byte_val int) ?VifRangeEntry {
     bv := byte_val & 0x7F
     if bv >= 0x00 and bv <= 0x07 { return VifRangeEntry{ min: 0x00, max: 0x07, name: "energy", symbol: "Wh", kind: "energy", shift: -3 } }
     if bv >= 0x08 and bv <= 0x0F { return VifRangeEntry{ min: 0x08, max: 0x0F, name: "energy", symbol: "J", kind: "energy", shift: 0 } }
@@ -1015,7 +984,7 @@ func apply_record_error_enhancement(enhancement string, ext_bytes []int) string 
     return enhancement
 }
 
-pub func parse_vif(data string, offset int) (ValueInformation, int, ?string) {
+func parse_vif(data string, offset int) (ValueInformation, int, ?string) {
     n := b.len(data)
     if offset >= n {
         var vi ValueInformation
@@ -1108,7 +1077,7 @@ pub func parse_vif(data string, offset int) (ValueInformation, int, ?string) {
 // Value decoder
 // ════════════════════════════════════════════════════════════════════════
 
-pub func decode_bcd(data string, lsb_order bool, strip_zeros bool) ?string {
+func decode_bcd(data string, lsb_order bool, strip_zeros bool) ?string {
     n := b.len(data)
     if n == 0 { return null }
 
@@ -1148,7 +1117,7 @@ pub func decode_bcd(data string, lsb_order bool, strip_zeros bool) ?string {
     return stripped
 }
 
-pub func decode_int(data string, lsb_order bool) ?string {
+func decode_int(data string, lsb_order bool) ?string {
     n := b.len(data)
     if n == 0 { return null }
 
@@ -1177,7 +1146,7 @@ pub func decode_int(data string, lsb_order bool) ?string {
     return std.conv.to_string(value)
 }
 
-pub func decode_real(data string) ?string {
+func decode_real(data string) ?string {
     n := b.len(data)
     if n < 4 { return null }
 
@@ -1188,7 +1157,7 @@ pub func decode_real(data string) ?string {
 // apply_decimal_shift applies a power-of-10 multiplier to a numeric string.
 // Positive shift = multiply by 10^shift (append zeros).
 // Negative shift = divide by 10^|shift| (insert decimal point).
-pub func apply_decimal_shift(val_str string, shift int) string {
+func apply_decimal_shift(val_str string, shift int) string {
     if shift == 0 { return val_str }
     if shift > 0 {
         var result string = val_str
@@ -1220,7 +1189,7 @@ pub func apply_decimal_shift(val_str string, shift int) string {
     return result
 }
 
-pub func decode_variable_length(data string, lsb_order bool) (string, ValueType) {
+func decode_variable_length(data string, lsb_order bool) (string, ValueType) {
     n := b.len(data)
     if n == 0 { return "", ValueType.none }
 
@@ -1283,7 +1252,7 @@ pub func decode_variable_length(data string, lsb_order bool) (string, ValueType)
     return hex.encode(payload), ValueType.binary
 }
 
-pub func decode_date(data string) ?string {
+func decode_date(data string) ?string {
     n := b.len(data)
     if n < 2 { return null }
 
@@ -1299,7 +1268,7 @@ pub func decode_date(data string) ?string {
     return std.fmt.format("%04d-%02d-%02d", year, month, day)
 }
 
-pub func decode_datetime(data string) ?string {
+func decode_datetime(data string) ?string {
     n := b.len(data)
     if n < 4 { return null }
 
@@ -1322,7 +1291,7 @@ pub func decode_datetime(data string) ?string {
 // Record assembly
 // ════════════════════════════════════════════════════════════════════════
 
-pub func decode_record(data string, offset int, lsb_order bool) (DataRecord, int, ?string) {
+func decode_record(data string, offset int, lsb_order bool) (DataRecord, int, ?string) {
     n := b.len(data)
     if offset >= n {
         var dr DataRecord
@@ -1489,7 +1458,7 @@ func decode_descriptor(data string, offset int) (DataRecord, int, ?string) {
 // Telegram decoder
 // ════════════════════════════════════════════════════════════════════════
 
-pub func decode_variable_header(data string, lsb_order bool) ?VariableDataHeader {
+func decode_variable_header(data string, lsb_order bool) ?VariableDataHeader {
     if b.len(data) < VARIABLE_DATA_HEADER_LEN { return null }
 
     // 4-byte BCD identification number (LSB order = byte-reversed)
@@ -1627,7 +1596,7 @@ func fixed_data_unit_spec(code int) FixedDataUnit {
     return FixedDataUnit{ code: code, label: "unknown", symbol: "", shift: -100 }
 }
 
-pub func decode_fixed_header(data string, lsb_order bool) ?FixedDataHeader {
+func decode_fixed_header(data string, lsb_order bool) ?FixedDataHeader {
     if b.len(data) < FIXED_DATA_HEADER_LEN { return null }
 
     id_bytes := bytes_slice(data, 0, 4)
@@ -1660,7 +1629,7 @@ pub func decode_fixed_header(data string, lsb_order bool) ?FixedDataHeader {
     }
 }
 
-pub func decode_records(data string, start_offset int, mode DecodeMode) ([]DataRecord, []Diagnostic, bool) {
+func decode_records(data string, start_offset int, mode DecodeMode) ([]DataRecord, []Diagnostic, bool) {
     records := []
     diags := []
     n := b.len(data)

@@ -693,6 +693,6 @@ DecodeResult
 - **Hex strings** can contain optional spaces — the decoder strips them automatically.
 - **Invalid hex** (non-hex characters, odd length, empty string) returns `FrameKind.unknown` with diagnostics.
 - **Checksum vs CRC-16**: The decoder auto-detects. Standard frames use 1-byte checksum; some meters use 2-byte CRC-16. Both are validated.
-- **Lenient mode**: The record decoder skips malformed records instead of stopping. Use `DecodeMode.strict` to stop on first error.
+- **Lenient mode** (default): The record decoder skips malformed records instead of stopping. Use `DecodeMode.strict` to stop on first error.
 - **Manufacturer-specific**: Bytes `0x0F` and `0x1F` in the DIF indicate manufacturer-specific data. The decoder stops record parsing at these bytes.
 - **Date/DateTime**: VIF kinds `0x6C` (date) and `0x6D` (datetime) trigger automatic packed-date decoding.

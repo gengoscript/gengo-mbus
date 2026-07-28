@@ -10,7 +10,7 @@ the caller provides hex string, gengo-mbus returns structured decode results.
 
 ```
 gengo-mbus/
-  mbus.gengo          # Monolithic decoder (~1800 lines)
+  mbus.gengo          # Monolithic decoder (~2300 lines)
   cli.gengo           # CLI entry point (reads hex from stdin)
   test_all.gengo      # 8 unit tests (frame + telegram)
   test_decode.gengo   # 6 frame decode tests
@@ -30,38 +30,28 @@ supports splitting but the monolithic approach was chosen for v1 to avoid
 cross-module type dependency issues and simplify compilation. The file is
 organized top-to-bottom:
 
-### 1. Constants & Imports (lines 1–230)
+### 1. Imports & Core Types (top)
 
-Imports `std` for println, byte operations, hex, etc. All named constants:
-- Frame markers (`START_ACK = 0xE5`, `START_SHORT = 0x10`, `START_LONG = 0x68`)
-- CI values (`CI_VARIABLE_DATA_LSB = 0x72`, `CI_FIXED_DATA_LSB = 0x73`, etc.)
-- Header lengths, VIF special codes, filler/manufacturer bytes
+Imports `std` for println, byte operations, hex, etc.
 
-### 2. Type Definitions (lines 81–256)
+All named constants for frame markers, CI values, VIF special codes, header
+lengths, filler/manufacturer bytes.
 
-Enums: `FrameKind`, `ApplicationKind`, `ValueType`, `DataEncoding`,
-`FunctionType`, `ControlFunction`, `Direction`, `Severity`.
+Struct, enum, and variant type definitions: `FrameKind`, `ApplicationKind`,
+`ValueType`, `DataEncoding`, `FunctionType`, `ControlFunction`, `Direction`,
+`Severity`, `Frame`, `Telegram`, `DecodeResult`, `Diagnostic`,
+`DataInformation`, `ValueInformation`, `DataRecord`, `VariableDataTelegram`,
+`FixedDataTelegram`, `CompactDataTelegram`, `FormatDataTelegram`, and all
+internal types. Variant types: `FrameBody`, `TelegramBody`.
 
-Structs: `Frame`, `AckFrame`, `ShortFrame`, `ControlFrame`, `LongFrame`,
-`ControlField`, `DataInformation`, `ValueInformation`, `Unit`,
-`DecodedValue`, `DataRecord`, `VariableDataHeader`, `FixedDataHeader`,
-`FixedDataUnit`, `FixedDataMediumUnit`,
-`VariableDataTelegram`, `FixedDataTelegram`, `CompactDataTelegram`,
-`FormatDataTelegram`, `Telegram`, `DecodeResult`, `Diagnostic`,
-`DifEncodingEntry`, `VifRangeEntry`, `VifExtensionEntry`.
-
-Variant types: `FrameBody`, `TelegramBody` (tagged unions).
-
-### 3. Helper Functions (lines 257–370)
+### 2. Internal Helpers
 
 - `strip_hex()` / `hex_to_binary()` — input normalization
-- `byte_at()` / `bytes_len()` / `bytes_slice()` / `bytes_to_ints()` — byte ops
-- `int_to_hex()` / `nibble_to_int()` — conversion
-- `power10()` — 10^exp for VIF multiplier
+- `bytes_slice()` — byte slice helper
 - `time_multiplier_value()` / `long_duration_multiplier_value()` — time unit helpers
-- `checksum()` / `crc16_en13757()` — CRC-16/M-Bus (poly 0x3D65)
+- `checksum()` / `crc16_en13757()` — 1-byte and 2-byte CRC/M-Bus (poly 0x3D65)
 
-### 4. Frame Decoder (lines 373–530)
+### 3. Frame Decoder
 
 `decode_frame(hex_str)`:
 1. Strip spaces, hex-decode to binary
@@ -69,117 +59,69 @@ Variant types: `FrameBody`, `TelegramBody` (tagged unions).
    - `0xE5` → ACK
    - `0x10` → Short (control + address + checksum)
    - `0x68` → Long or Control (check L-field)
-3. Validate length
-4. Detect checksum vs CRC-16 based on frame length:
-   - `n == L + 6` → 1-byte checksum
-   - `n >= L + 7` → 2-byte CRC-16
-5. Validate integrity and stop byte
-6. Return `Frame` with `kind`, `body` (variant), `checksum_valid`, `diagnostics`
+3. Validate length, duplicated L-fields, stop byte
+4. Auto-detect checksum vs CRC-16 from total length
+5. Return `Frame` with `kind`, `body` (variant), `checksum_valid`, `diagnostics`
 
-### 5. DIF/DIFE Parser (lines 530–620)
+### 4. DIF/DIFE Parser
 
 `parse_dif(data, offset)`:
-- Low nibble → `DifEncodingEntry` (encoding + length, see table below)
-- Bit 6 → storage bit 0; DIFE bytes extend storage, tariff, subunit
-- Bit 7 → extension follows
+- Low nibble → `DifEncodingEntry` (encoding + length)
+- DIF bit 6 + DIFE bytes → storage number, tariff, subunit
+- DIF bit 7 → extension chain follows
 
-| Nibble | Encoding | Length |
-|--------|----------|--------|
-| 0x00   | no_data  | 0      |
-| 0x01–04 | integer | 1–4    |
-| 0x05   | real32   | 4      |
-| 0x06   | integer  | 6      |
-| 0x07   | integer  | 8      |
-| 0x08   | no_data  | 0      |
-| 0x09–0C | bcd     | 1–4    |
-| 0x0D   | variable_length | — |
-| 0x0E   | bcd      | 6      |
-| 0x0F   | special_function | 0 |
-
-### 6. VIF/VIFE Parser (lines 626–1030)
+### 5. VIF/VIFE Parser
 
 `parse_vif(data, offset)`:
-- Mask off bit 7 (extension flag)
-- `get_vif_range(bv)` — 35-entry if/else chain mapping byte ranges to VIF info
-- `decode_base_vif(base)` — dispatches on 14 VIF ranges + special codes
+- `get_vif_range(bv)` — byte range lookup for 35 VIF categories
+- `decode_base_vif(base)` — standard VIF dispatch
 - `decode_main_extension_vif(ext_bytes)` — handles `0xFD` chain (>70 entries)
 - `decode_alternate_extension_vif(ext_bytes)` — handles `0xFB` chain
-- `decode_record_error_vife(code)` — error enhancement codes
 - Special VIFs: `0x7C` (custom VIF with inline text), `0x7E` (any VIF),
-  `0x7F` (manufacturer-specific), `0x6F` (reserved)
+  `0x7F` (manufacturer-specific)
 
-VIF multiplier: stored as integer string, applied via `apply_decimal_shift()`
-which either appends zeros (positive shift) or inserts a decimal point
-(negative shift). Shift value 99 means "duration" (time-based unit) and is
-applied as hours/minutes/seconds formatting.
+### 6. Value Decoders
 
-### 7. Value Decoders (lines 1030–1240)
+- `decode_bcd()` — nibble-at-a-time BCD
+- `decode_int()` — multi-byte integer with sign extension
+- `decode_real()` — 4-byte IEEE 754 via `b.f32le_at()`
+- `apply_decimal_shift()` — power-of-10 scaling
+- `decode_variable_length()` — LVAR marker dispatch for strings, BCD, binary
+- `decode_date()` — 2-byte packed date
+- `decode_datetime()` — 4-byte packed datetime
 
-- `decode_bcd(data, lsb_order, strip_zeros)` — nibble-at-a-time BCD
-- `decode_int(data, lsb_order)` — multi-byte integer with sign extension
-- `decode_real(data)` — 4-byte IEEE 754 via `b.f32le_at()`
-- `apply_decimal_shift(val_str, shift)` — power-of-10 scaling
-- `decode_variable_length(data, lsb_order)` — LVAR marker dispatch:
-  `0x00–0xBF` = N-byte string, `0xC0–0xCF` = N-byte BCD,
-  `0xD0–0xDF` = N-byte integer, `0xE0–0xEF` = N-byte binary,
-  `0xF0–0xF4` = 4(N-236)-byte binary, `0xF5`=48-byte, `0xF6`=64-byte
-- `decode_date(data)` — 2-byte packed: year(7b) + month(4b) + day(5b)
-- `decode_datetime(data)` — 4-byte packed: date + hour(5b) + minute(6b) + sec(5b)
-
-### 8. Record Assembly (lines 1240–1370)
+### 7. Record Assembly
 
 `decode_record(data, offset, lsb_order)`:
 1. Parse DIF/DIFE → `DataInformation`
 2. Parse VIF/VIFE → `ValueInformation`
-3. Extract `data_length` bytes from DIF
-4. Decode value bytes per encoding
-5. Apply VIF multiplier for standard VIFs (not date/datetime/identification)
-6. Return `DataRecord` or `UnknownRecord`
+3. Extract and decode value bytes per encoding
+4. Apply VIF multiplier for measurable quantities
 
-`decode_records(data, start_offset, mode)`:
+`decode_records(data, offset, mode)`:
 - Loop: parse record, advance offset by consumed bytes
 - `0x2F` = filler byte → stop
 - `0xFD`/`0xFC` = manufacturer-specific → stop
-- Errors in lenient mode: skip 1 byte and continue
+- In lenient mode: skip 1 byte on error and continue
 
-### 9. Fixed Data Helpers (lines 1386–1530)
+### 8. Fixed Data Decoder
 
-`fixed_data_medium_name(code)` — maps 4-bit medium code to string (water, gas, heat, etc.)
-
-`fixed_data_unit_spec(code)` — maps 6-bit unit code to `FixedDataUnit` with label,
-symbol, and power-of-10 shift. Handles all 64 unit codes grouped into ranges:
-energy (Wh/kWh/MWh, kJ/MJ/GJ), power (W/kW/MW), flow rate (ml/l/m³), temperature
-(degC_0_001), HCA, and special codes (same_but_historic, without_units).
-
-`decode_fixed_header(data, lsb_order)`:
-- Parses 8-byte header: identification (4 BCD), access_num, status, medium_unit (2 bytes)
-- Extracts medium code from high bits of both medium/unit bytes
-- Extracts counter_1_unit and counter_2_unit from low 6 bits of each byte
-- Returns `FixedDataHeader` with fully parsed `FixedDataMediumUnit`
-
-### 10. Telegram Decoder (lines 1530–1800)
-
-`decode_telegram(frame)`:
-- CI dispatch:
-  - `0x72`/`0x76` → variable_data: parse 12-byte header, decode records
-  - `0x73`/`0x77` → fixed_data: parse 8-byte header, 2×4-byte BCD counters with
-    unit lookup, scaling, and undecoded_data capture
-  - `0x80`/`0x81`/`0x82` → compact_data: stub (needs format template)
-  - `0x83`/`0x84`/`0x85` → format_data: stub
-  - `0x79`/`0x7B` → wireless encrypted: stub
+- `fixed_data_medium_name(code)` — maps 4-bit medium code to string
+- `fixed_data_unit_spec(code)` — maps 6-bit unit code to `FixedDataUnit`
+- `decode_fixed_header()` — parses 8-byte fixed data header
 
 Fixed data counter decoding:
-- Decodes 4-byte BCD for each counter
-- Resolves units from `FixedDataMediumUnit` in header
-- "same_but_historic" counter inherits unit from counter_1
-- Applies decimal scaling via `apply_decimal_shift()`
-- Captures any trailing bytes as `undecoded_data`
+- 2×4-byte BCD counters resolved via medium/unit byte
+- "same_but_historic" inherits counter_1's unit
+- Decimal scaling applied automatically
 
-Header decoders:
-- `decode_variable_header()`: identification (4 BCD) + manufacturer (2-char) +
-  version + medium + access_num + status + signature
-- `decode_fixed_header()`: identification (4 BCD) + access_num + status +
-  medium_unit (parsed into `FixedDataMediumUnit` with medium name and unit specs)
+### 9. Telegram Decoder
+
+`decode_telegram(frame)` — CI dispatch:
+- `0x72`/`0x76` → variable_data
+- `0x73`/`0x77` → fixed_data
+- `0x79`/`0x7B` → compact_data (stub)
+- `0x69`/`0x6A`/`0x6B` → format_data (stub)
 
 ## Public API
 
@@ -195,7 +137,28 @@ pub func decode_frame(hex_str string) Frame
 
 pub func decode_telegram(frame Frame) Telegram
     // Telegram-level from a decoded frame
+
+pub func checksum(hex_str string) ?int
+    // Compute 1-byte checksum of hex string data
+
+pub func crc16_en13757(hex_str string) ?int
+    // Compute M-Bus CRC-16 (poly 0x3D65)
+
+pub func decode_status_flags(status_byte int) StatusFlags
+    // Decode status byte into named bit flags
+
+pub func telegram_to_json(t Telegram) string
+pub func frame_to_json(f Frame) string
+pub func decode_result_to_json(r DecodeResult) string
+    // Export to JSON (manually built, no std.json dependency)
+
+pub func telegram_to_map(t Telegram) map[string]string
+    // Export to flat dot-separated key-value map
 ```
+
+Internal-only functions (not part of public API) include the DIF/VIF parsers,
+value decoders (`decode_bcd`, `decode_int`, `decode_real`, etc.), record
+assembly, and header decoders. These may change without notice.
 
 ## CLI
 
