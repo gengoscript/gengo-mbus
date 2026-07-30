@@ -1159,6 +1159,8 @@ func decode_real(data string) ?string {
 // Negative shift = divide by 10^|shift| (insert decimal point).
 func apply_decimal_shift(val_str string, shift int) string {
     if shift == 0 { return val_str }
+    // Reject unrealistically large shifts (power-of-10 shifts are typically -12..12)
+    if shift > 100 or shift < -100 { return val_str }
     if shift > 0 {
         var result string = val_str
         for i := 0; i < shift; i++ {
@@ -1389,11 +1391,13 @@ func decode_record(data string, offset int, lsb_order bool) (DataRecord, int, ?s
         }
     }
 
-    // Apply VIF multiplier for numeric values
+    // Apply VIF multiplier for numeric values (power-of-10 shifts only)
     if vif_info.multiplier != 0 and decoded_val.val_type != ValueType.none and decoded_val.val_type != ValueType.date and decoded_val.val_type != ValueType.datetime and decoded_val.val_type != ValueType.string and decoded_val.val_type != ValueType.unknown {
-        applied := apply_decimal_shift(decoded_val.value, vif_info.multiplier)
-        decoded_val.value = applied
-        decoded_val.scaled = true
+        if vif_info.multiplier <= 100 and vif_info.multiplier >= -100 {
+            applied := apply_decimal_shift(decoded_val.value, vif_info.multiplier)
+            decoded_val.value = applied
+            decoded_val.scaled = true
+        }
     }
 
     total_consumed := dif_consumed + vif_consumed + value_consumed
@@ -2041,56 +2045,23 @@ func json_arr(items []string) string {
 func diagnostics_to_json(diags []Diagnostic) string {
     items := []
     for d in diags {
-        offset_str := "null"
-        if d.offset != null {
-            offset_str = json_i(d.offset)
-        }
-        pairs := [
-            json_kv("severity", json_s(severity_str(d.severity))),
-            json_kv("code", json_s(d.code)),
-            json_kv("message", json_s(d.msg)),
-            json_kv("offset", offset_str),
-        ]
-        items = std.core.append(items, json_obj(pairs))
+        off := "null"
+        if d.offset != null { off = json_i(d.offset) }
+        items = std.core.append(items, json_obj([json_kv("severity", json_s(severity_str(d.severity))), json_kv("code", json_s(d.code)), json_kv("message", json_s(d.msg)), json_kv("offset", off)]))
     }
     return json_arr(items)
 }
 
 func decoded_value_to_json(dv DecodedValue) string {
-    pairs := [
-        json_kv("value", json_s(dv.value)),
-        json_kv("type", json_s(value_type_str(dv.val_type))),
-        json_kv("unit_name", json_s(dv.unit.name)),
-        json_kv("unit_symbol", json_s(dv.unit.symbol)),
-        json_kv("scaled", json_b(dv.scaled)),
-    ]
-    return json_obj(pairs)
+    return json_obj([json_kv("value", json_s(dv.value)), json_kv("type", json_s(value_type_str(dv.val_type))), json_kv("scaled", json_b(dv.scaled))])
 }
 
 func record_to_json(rec DataRecord) string {
-    pairs := [
-        json_kv("vif_kind", json_s(rec.vif.vif_kind)),
-        json_kv("unit_name", json_s(rec.vif.unit.name)),
-        json_kv("unit_symbol", json_s(rec.vif.unit.symbol)),
-        json_kv("multiplier", json_i(rec.vif.multiplier)),
-        json_kv("value", decoded_value_to_json(rec.value)),
-        json_kv("function", json_s(function_type_str(rec.function))),
-        json_kv("storage_number", json_i(rec.storage_number)),
-    ]
-    return json_obj(pairs)
+    return json_obj([json_kv("vif_kind", json_s(rec.vif.vif_kind)), json_kv("unit_name", json_s(rec.vif.unit.name)), json_kv("unit_symbol", json_s(rec.vif.unit.symbol)), json_kv("multiplier", json_i(rec.vif.multiplier)), json_kv("value", decoded_value_to_json(rec.value)), json_kv("function", json_s(function_type_str(rec.function))), json_kv("storage_number", json_i(rec.storage_number))])
 }
 
 func variable_header_to_json(h VariableDataHeader) string {
-    pairs := [
-        json_kv("identification", json_s(h.identification)),
-        json_kv("manufacturer", json_s(h.manufacturer)),
-        json_kv("version", json_i(h.version)),
-        json_kv("medium", json_i(h.medium)),
-        json_kv("access_number", json_i(h.access_number)),
-        json_kv("status", json_i(h.status)),
-        json_kv("signature", json_s(h.signature)),
-    ]
-    return json_obj(pairs)
+    return json_obj([json_kv("identification", json_s(h.identification)), json_kv("manufacturer", json_s(h.manufacturer)), json_kv("version", json_i(h.version)), json_kv("medium", json_i(h.medium)), json_kv("access_number", json_i(h.access_number)), json_kv("status", json_i(h.status)), json_kv("signature", json_s(h.signature))])
 }
 
 func variable_data_to_json(vd VariableDataTelegram) string {
@@ -2098,30 +2069,14 @@ func variable_data_to_json(vd VariableDataTelegram) string {
     for rec in vd.records {
         rec_items = std.core.append(rec_items, record_to_json(rec))
     }
-    pairs := [
-        json_kv("header", variable_header_to_json(vd.header)),
-        json_kv("records", json_arr(rec_items)),
-        json_kv("more_records_follow", json_b(vd.more_records_follow)),
-    ]
-    return json_obj(pairs)
+    return json_obj([json_kv("header", variable_header_to_json(vd.header)), json_kv("records", json_arr(rec_items)), json_kv("more_records_follow", json_b(vd.more_records_follow))])
 }
 
 func fixed_header_to_json(h FixedDataHeader) string {
-    pairs := [
-        json_kv("identification", json_s(h.identification)),
-        json_kv("access_number", json_i(h.access_number)),
-        json_kv("status", json_i(h.status)),
-    ]
+    pairs := [json_kv("identification", json_s(h.identification)), json_kv("access_number", json_i(h.access_number)), json_kv("status", json_i(h.status))]
     if h.medium_unit != null {
         mu := h.medium_unit
-        mu_pairs := [
-            json_kv("medium", json_s(mu.medium)),
-            json_kv("medium_code", json_i(mu.medium_code)),
-            json_kv("counter_1_label", json_s(mu.counter_1_unit.label)),
-            json_kv("counter_1_symbol", json_s(mu.counter_1_unit.symbol)),
-            json_kv("counter_2_label", json_s(mu.counter_2_unit.label)),
-            json_kv("counter_2_symbol", json_s(mu.counter_2_unit.symbol)),
-        ]
+        mu_pairs := [json_kv("medium", json_s(mu.medium)), json_kv("medium_code", json_i(mu.medium_code)), json_kv("counter_1_label", json_s(mu.counter_1_unit.label)), json_kv("counter_1_symbol", json_s(mu.counter_1_unit.symbol)), json_kv("counter_2_label", json_s(mu.counter_2_unit.label)), json_kv("counter_2_symbol", json_s(mu.counter_2_unit.symbol))]
         pairs = std.core.append(pairs, json_kv("medium_unit", json_obj(mu_pairs)))
     } else {
         pairs = std.core.append(pairs, json_kv("medium_unit", "null"))
@@ -2134,21 +2089,11 @@ func fixed_data_to_json(fd FixedDataTelegram) string {
     for c in fd.counters {
         c_items = std.core.append(c_items, decoded_value_to_json(c))
     }
-    pairs := [
-        json_kv("header", fixed_header_to_json(fd.header)),
-        json_kv("counters", json_arr(c_items)),
-        json_kv("undecoded_data", json_s(fd.undecoded_data)),
-    ]
-    return json_obj(pairs)
+    return json_obj([json_kv("header", fixed_header_to_json(fd.header)), json_kv("counters", json_arr(c_items)), json_kv("undecoded_data", json_s(fd.undecoded_data))])
 }
 
 func compact_data_to_json(cd CompactDataTelegram) string {
-    pairs := [
-        json_kv("format_signature", json_i(cd.format_signature)),
-        json_kv("full_frame_crc", json_i(cd.full_frame_crc)),
-        json_kv("compact_data", json_s(cd.compact_data)),
-    ]
-    return json_obj(pairs)
+    return json_obj([json_kv("format_signature", json_i(cd.format_signature)), json_kv("full_frame_crc", json_i(cd.full_frame_crc)), json_kv("compact_data", json_s(cd.compact_data))])
 }
 
 func format_data_to_json(fd FormatDataTelegram) string {
@@ -2164,53 +2109,35 @@ func format_data_to_json(fd FormatDataTelegram) string {
 }
 
 pub func telegram_to_json(t Telegram) string {
-    kind_str := application_kind_str(t.kind)
-    body_json := "null"
+    k := application_kind_str(t.kind)
+    b := "null"
     if t.body != null {
         switch t.body {
-            case .variable_data as vd { body_json = variable_data_to_json(vd) }
-            case .fixed_data as fd { body_json = fixed_data_to_json(fd) }
-            case .compact_data as cd { body_json = compact_data_to_json(cd) }
-            case .format_data as fd { body_json = format_data_to_json(fd) }
+            case .variable_data as vd { b = variable_data_to_json(vd) }
+            case .fixed_data as fd { b = fixed_data_to_json(fd) }
+            case .compact_data as cd { b = compact_data_to_json(cd) }
+            case .format_data as fd { b = format_data_to_json(fd) }
             default { }
         }
     }
-    pairs := [
-        json_kv("kind", json_s(kind_str)),
-        json_kv("body", body_json),
-        json_kv("diagnostics", diagnostics_to_json(t.diagnostics)),
-    ]
-    return json_obj(pairs)
+    return json_obj([json_kv("kind", json_s(k)), json_kv("body", b), json_kv("diagnostics", diagnostics_to_json(t.diagnostics))])
 }
 
 pub func frame_to_json(f Frame) string {
-    kind_str := frame_kind_str(f.kind)
-    cs_str := "null"
-    if f.checksum != null { cs_str = json_i(f.checksum) }
-    cs_valid_str := "null"
-    if f.checksum_valid != null { cs_valid_str = json_b(f.checksum_valid) }
-    pairs := [
-        json_kv("kind", json_s(kind_str)),
-        json_kv("checksum", cs_str),
-        json_kv("checksum_valid", cs_valid_str),
-        json_kv("diagnostics", diagnostics_to_json(f.diagnostics)),
-    ]
-    return json_obj(pairs)
+    k := frame_kind_str(f.kind)
+    cs := "null"
+    if f.checksum != null { cs = json_i(f.checksum) }
+    cv := "null"
+    if f.checksum_valid != null { cv = json_b(f.checksum_valid) }
+    return json_obj([json_kv("kind", json_s(k)), json_kv("checksum", cs), json_kv("checksum_valid", cv), json_kv("diagnostics", diagnostics_to_json(f.diagnostics))])
 }
 
 pub func decode_result_to_json(r DecodeResult) string {
-    ok_str := json_b(r.ok)
-    frame_json := "null"
-    if r.frame != null { frame_json = frame_to_json(r.frame) }
-    tel_json := "null"
-    if r.telegram != null { tel_json = telegram_to_json(r.telegram) }
-    pairs := [
-        json_kv("ok", ok_str),
-        json_kv("frame", frame_json),
-        json_kv("telegram", tel_json),
-        json_kv("diagnostics", diagnostics_to_json(r.diagnostics)),
-    ]
-    return json_obj(pairs)
+    fj := "null"
+    if r.frame != null { fj = frame_to_json(r.frame) }
+    tj := "null"
+    if r.telegram != null { tj = telegram_to_json(r.telegram) }
+    return json_obj([json_kv("ok", json_b(r.ok)), json_kv("frame", fj), json_kv("telegram", tj), json_kv("diagnostics", diagnostics_to_json(r.diagnostics))])
 }
 
 // ── Flat map export ───────────────────────────────────────────────────

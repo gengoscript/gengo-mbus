@@ -1,0 +1,40 @@
+name: Deploy web to GitHub Pages
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build bundle
+        run: |
+          mkdir -p web/gengo
+          cp mbus.gengo web/gengo/mbus.gengo
+          python3 -c "
+          import zipfile
+          with zipfile.ZipFile('web/gengo/mbus.zip', 'w', zipfile.ZIP_DEFLATED) as z:
+              z.write('web/gengo/mbus.gengo', 'mbus.gengo')
+          "
+
+      - name: Prepare static site
+        run: |
+          mkdir -p _site
+          cp web/index.html web/gengo-engine.wasm _site/
+          cp -r web/gengo _site/
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4

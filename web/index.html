@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>M-Bus Decoder</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #fff; color: #222; line-height: 1.5; padding: 2rem 1rem;
+  }
+  #app { max-width: 720px; margin: 0 auto; }
+  header { margin-bottom: 2rem; text-align: center; }
+  header h1 { font-size: 1.5rem; color: #1a1a2e; }
+  header p { color: #888; font-size: 0.9rem; }
+
+  section { margin-bottom: 2rem; }
+  section + section { padding-top: 1.5rem; border-top: 1px solid #eee; }
+
+  [title] { position: relative; cursor: help; }
+  [title]:hover::after {
+    content: attr(title); position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%);
+    background: #333; color: #fff; font-size: 0.75rem; padding: 0.4rem 0.7rem; border-radius: 4px;
+    white-space: nowrap; z-index: 10; pointer-events: none;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+
+  .input-row { display: flex; gap: 0.5rem; margin-bottom: 0.75rem; }
+  .input-row input[type=text] {
+    flex: 1; padding: 0.6rem 0.8rem; border: 1px solid #ccc; border-radius: 6px;
+    font-family: 'SF Mono', 'Cascadia Code', 'Consolas', monospace; font-size: 0.9rem;
+  }
+  .input-row input[type=text]:focus { outline: none; border-color: #4a6cf7; box-shadow: 0 0 0 2px rgba(74,108,247,.2); }
+  .input-row button {
+    padding: 0.6rem 1.2rem; background: #4a6cf7; color: #fff; border: none;
+    border-radius: 6px; cursor: pointer; font-size: 0.9rem; font-weight: 600;
+    white-space: nowrap;
+  }
+  .input-row button:hover { background: #3b5de7; }
+  .input-row button:disabled { background: #999; cursor: not-allowed; }
+
+  .file-row { font-size: 0.85rem; color: #555; }
+  .file-row input[type=file] { margin-left: 0.5rem; }
+
+
+
+  #error-section { display: none; }
+  #error-section.visible { display: block; }
+
+  h2 { font-size: 1.1rem; margin-bottom: 0.75rem; color: #1a1a2e; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  th, td { text-align: left; padding: 0.5rem 0.6rem; border-bottom: 1px solid #e0e0e0; }
+  th { font-weight: 600; color: #555; white-space: nowrap; }
+  td { font-family: 'SF Mono', 'Cascadia Code', 'Consolas', monospace; }
+  tbody tr:hover { background: #fafafa; }
+
+  .tag { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 4px; font-size: 0.75rem; font-weight: 600; }
+  .tag-ok { background: #d4edda; color: #155724; }
+  .tag-invalid { background: #f8d7da; color: #721c24; }
+  .tag-warn { background: #fff3cd; color: #856404; }
+
+  .diagnostics { margin-top: 0.5rem; }
+  .diagnostics li { font-size: 0.85rem; padding: 0.2rem 0; color: #856404; }
+  .diagnostics li.error { color: #721c24; }
+
+  .section-title { font-weight: 600; font-size: 0.9rem; margin: 1rem 0 0.5rem; color: #333; }
+
+  @media (max-width: 600px) {
+    .input-row { flex-direction: column; }
+    .input-row button { width: 100%; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>M-Bus Decoder</h1>
+    <p>Decode M-Bus telegram frames using Gengo Engine</p>
+  </header>
+
+  <section id="input-section">
+    <div class="input-row">
+      <input type="text" id="hex-input" value="683d3d68080b7221000000b05c021b120000000c784904006402750a0001fd711e2f2f0a6620020afb1a310502fd971d00002f2f2f2f2f2f2f2f2f2f2f2f2f2f2fdd16" spellcheck="false" title="Hex-encoded M-Bus frame (without spaces, e.g. 684401064332...)" />
+      <button id="decode-btn" disabled title="Decode the hex frame using the Gengo engine">Decode</button>
+    </div>
+    <div class="file-row">
+      <label title="Load a binary M-Bus frame from a .bin, .dat or .hex file">Upload binary frame: <input type="file" id="file-input" accept=".bin,.dat,.hex" /></label>
+    </div>
+  </section>
+
+  <section id="error-section"></section>
+
+  <section id="output-section" style="display:none">
+    <h2>Decoded Telegram</h2>
+    <div id="results"></div>
+  </section>
+
+  <div id="status" style="display:none"></div>
+</div>
+
+<script>
+// ── ValueWire helpers ──────────────────────────────────────────────────────
+
+const WIRE_SIZE    = 24;
+const TAG_NULL     = 0;
+const TAG_BOOL     = 1;
+const TAG_NUM      = 2;
+const TAG_STR      = 3;
+const TAG_ERR      = 6;
+const FLAG_INTEGER = 0x01;
+
+function wireRead(dv, off) {
+  const tag     = dv.getUint8(off);
+  const flags   = dv.getUint8(off + 1);
+  const payload = dv.getBigUint64(off + 8, true);
+  const len     = dv.getUint32(off + 16, true);
+  const next    = off + WIRE_SIZE;
+  switch (tag) {
+    case TAG_NULL: return [null, next];
+    case TAG_BOOL: return [payload !== 0n, next];
+    case TAG_NUM: {
+      if (flags & FLAG_INTEGER) return [Number(dv.getBigInt64(off + 8, true)), next];
+      const tmp = new ArrayBuffer(8);
+      new BigUint64Array(tmp)[0] = payload;
+      return [new Float64Array(tmp)[0], next];
+    }
+    case TAG_STR:
+    case TAG_ERR: {
+      if (len === 0) return ['', next];
+      const ptr   = Number(payload);
+      const bytes = new Uint8Array(dv.buffer, ptr, len);
+      return [new TextDecoder().decode(bytes), next];
+    }
+    default: return [null, next];
+  }
+}
+
+function wireWrite(dv, off, value) {
+  for (let i = 0; i < WIRE_SIZE; i++) dv.setUint8(off + i, 0);
+  if (value === null || value === undefined) {
+    dv.setUint8(off, TAG_NULL);
+  } else if (typeof value === 'boolean') {
+    dv.setUint8(off, TAG_BOOL);
+    dv.setBigUint64(off + 8, value ? 1n : 0n, true);
+  } else if (typeof value === 'number') {
+    dv.setUint8(off, TAG_NUM);
+    if (Number.isInteger(value)) {
+      dv.setUint8(off + 1, FLAG_INTEGER);
+      dv.setBigInt64(off + 8, BigInt(value), true);
+    } else {
+      const tmp = new ArrayBuffer(8);
+      new Float64Array(tmp)[0] = value;
+      dv.setBigUint64(off + 8, new BigUint64Array(tmp)[0], true);
+    }
+  }
+}
+
+// ── InstanceConfig layout (WASM32) ─────────────────────────────────────────
+const CONFIG_SIZE = 40;
+const SCRATCH_PAGES = 8;
+const HOST_CALL_ID_BASE = 0x1000;
+const FUNC_DEF_SIZE = 12;
+
+// ── Engine class (browser) ─────────────────────────────────────────────────
+class Engine {
+  #inst; #mem; #handle; #scratchBase; #scratchPos;
+
+  constructor(inst, mem, handle, scratchBase) {
+    this.#inst = inst;
+    this.#mem = mem;
+    this.#handle = handle;
+    this.#scratchBase = scratchBase;
+    this.#scratchPos = scratchBase;
+  }
+
+  static async load(url, opts = {}) {
+    const memRef = { current: null };
+
+    const importObj = {
+      wasi_snapshot_preview1: {
+        random_get(bufPtr, bufLen) {
+          const buf = new Uint8Array(memRef.current.buffer, bufPtr, bufLen);
+          crypto.getRandomValues(buf);
+          return 0;
+        },
+        clock_time_get(_clockId, _precision, timePtr) {
+          const ns = BigInt(Date.now()) * 1_000_000n;
+          new DataView(memRef.current.buffer).setBigUint64(timePtr, ns, true);
+          return 0;
+        },
+        clock_res_get(_clockId, resPtr) {
+          new DataView(memRef.current.buffer).setBigUint64(resPtr, 1_000_000n, true);
+          return 0;
+        },
+        environ_sizes_get(countPtr, bufSizePtr) {
+          const dv = new DataView(memRef.current.buffer);
+          dv.setUint32(countPtr, 0, true);
+          dv.setUint32(bufSizePtr, 0, true);
+          return 0;
+        },
+        environ_get() { return 0; },
+        poll_oneoff(_in, _out, _nsubs, neventPtr) {
+          new DataView(memRef.current.buffer).setUint32(neventPtr, 0, true);
+          return 0;
+        },
+        fd_write(fd, iovsPtr, iovsLen, nwrittenPtr) {
+          const dv = new DataView(memRef.current.buffer);
+          let total = 0;
+          for (let i = 0; i < iovsLen; i++)
+            total += dv.getUint32(iovsPtr + i * 8 + 4, true);
+          dv.setUint32(nwrittenPtr, total, true);
+          return 0;
+        },
+        fd_read()               { return 8; },
+        fd_seek()               { return 8; },
+        fd_close()              { return 8; },
+        fd_fdstat_get()         { return 8; },
+        fd_filestat_get()       { return 8; },
+        fd_filestat_set_size()  { return 8; },
+        fd_filestat_set_times() { return 8; },
+        fd_pread()              { return 8; },
+        fd_pwrite()             { return 8; },
+        fd_readdir()            { return 8; },
+        fd_sync()               { return 8; },
+        path_open()             { return 8; },
+        path_filestat_get()     { return 8; },
+        path_create_directory() { return 8; },
+        path_remove_directory() { return 8; },
+        path_unlink_file()      { return 8; },
+        path_readlink()         { return 8; },
+      },
+      env: {
+        gengo_write(_ptr, _len, _isStderr) {
+          // stdout/stderr — silently ignored in the browser
+        },
+        gengo_read() { return 0; },
+      },
+    };
+
+    const response = await fetch(url);
+    const { instance } = await WebAssembly.instantiateStreaming(response, importObj);
+    const mem = instance.exports.memory;
+    memRef.current = mem;
+
+    const initialPages = mem.grow(SCRATCH_PAGES);
+    const scratchBase = initialPages * 65536;
+
+    let handle;
+    if (opts.maxOps !== undefined) {
+      const dv = new DataView(mem.buffer);
+      const cfg = scratchBase;
+      dv.setUint32  (cfg +  0, 524288, true);
+      dv.setUint32  (cfg +  4, 2048,   true);
+      dv.setUint32  (cfg +  8, 512,    true);
+      dv.setUint32  (cfg + 12, 64,     true);
+      dv.setUint32  (cfg + 16, 128,    true);
+      dv.setBigInt64(cfg + 24, BigInt(opts.maxOps), true);
+      dv.setUint8   (cfg + 32, 0);
+      handle = instance.exports.engine_init_with_config(cfg);
+    } else {
+      handle = instance.exports.engine_init();
+    }
+    if (handle <= 0) throw new Error(`engine_init failed (code ${handle})`);
+
+    return new Engine(instance, mem, handle, scratchBase + CONFIG_SIZE);
+  }
+
+  #resetScratch() { this.#scratchPos = this.#scratchBase; }
+  #bump(n) {
+    const ptr = this.#scratchPos;
+    this.#scratchPos += n;
+    return ptr;
+  }
+  #align(n) {
+    this.#scratchPos = (this.#scratchPos + n - 1) & ~(n - 1);
+  }
+  #writeString(s) {
+    const bytes = new TextEncoder().encode(s);
+    const ptr = this.#bump(bytes.length);
+    new Uint8Array(this.#mem.buffer, ptr, bytes.length).set(bytes);
+    return [ptr, bytes.length];
+  }
+  loadBundle(name, zipData) {
+    this.#resetScratch();
+    const [namePtr, nameLen] = this.#writeString(name);
+    this.#align(4);
+    const zipPtr = this.#scratchPos;
+    new Uint8Array(this.#mem.buffer, zipPtr, zipData.byteLength).set(new Uint8Array(zipData));
+    this.#bump(zipData.byteLength);
+    const rc = this.#inst.exports.engine_load_bundle(
+      this.#handle, namePtr, nameLen, zipPtr, zipData.byteLength,
+    );
+    if (rc !== 0) throw new Error(`engine_load_bundle failed (code ${rc})`);
+  }
+
+  run(source) {
+    this.#resetScratch();
+    const [ptr, len] = this.#writeString(source);
+    const rc = this.#inst.exports.engine_run(this.#handle, ptr, len);
+    if (rc !== 0) return { ok: false, error: this.#lastError() };
+    return { ok: true };
+  }
+
+  call(name, ...args) {
+    this.#resetScratch();
+    const dv = new DataView(this.#mem.buffer);
+    const [namePtr, nameLen] = this.#writeString(name);
+
+    this.#align(8);
+    const argsBase = this.#scratchPos;
+    this.#bump(WIRE_SIZE * args.length);
+    for (let i = 0; i < WIRE_SIZE * args.length; i++)
+      dv.setUint8(argsBase + i, 0);
+
+    for (let i = 0; i < args.length; i++) {
+      const off = argsBase + i * WIRE_SIZE;
+      const arg = args[i];
+      if (arg === null || arg === undefined) {
+        dv.setUint8(off, TAG_NULL);
+      } else if (typeof arg === 'boolean') {
+        dv.setUint8(off, TAG_BOOL);
+        dv.setBigUint64(off + 8, arg ? 1n : 0n, true);
+      } else if (typeof arg === 'number') {
+        dv.setUint8(off, TAG_NUM);
+        if (Number.isInteger(arg)) dv.setUint8(off + 1, FLAG_INTEGER);
+        const tmp = new ArrayBuffer(8);
+        new Float64Array(tmp)[0] = arg;
+        dv.setBigUint64(off + 8, new BigUint64Array(tmp)[0], true);
+      } else if (typeof arg === 'string') {
+        const [strPtr, strLen] = this.#writeString(arg);
+        dv.setUint8(off, TAG_STR);
+        dv.setBigUint64(off + 8, BigInt(strPtr), true);
+        dv.setUint32(off + 16, strLen, true);
+      }
+    }
+
+    this.#align(8);
+    const outPtr = this.#bump(WIRE_SIZE);
+    for (let i = 0; i < WIRE_SIZE; i++) dv.setUint8(outPtr + i, 0);
+
+    const rc = this.#inst.exports.engine_call(
+      this.#handle, namePtr, nameLen, argsBase, args.length, outPtr,
+    );
+    if (rc !== 0) return { ok: false, error: this.#lastError() };
+
+    const [value] = wireRead(new DataView(this.#mem.buffer), outPtr);
+    return { ok: true, value };
+  }
+
+  #lastError() {
+    this.#resetScratch();
+    const buf = this.#bump(512);
+    const n = this.#inst.exports.engine_last_error(this.#handle, buf, 512);
+    if (n <= 0) return '(no error)';
+    const msg = new TextDecoder().decode(new Uint8Array(this.#mem.buffer, buf, n));
+    const line = this.#inst.exports.engine_last_error_line(this.#handle);
+    const col = this.#inst.exports.engine_last_error_col(this.#handle);
+    return line > 0 ? `${msg} (line ${line}, col ${col})` : msg;
+  }
+
+  free() {
+    if (this.#handle > 0) {
+      this.#inst.exports.engine_destroy(this.#handle);
+      this.#handle = 0;
+    }
+  }
+}
+
+// ── Render helpers ─────────────────────────────────────────────────────────
+
+function esc(str) {
+  const d = document.createElement('div');
+  d.textContent = str;
+  return d.innerHTML;
+}
+
+function tag(text, cls) {
+  return `<span class="tag tag-${cls}">${esc(text)}</span>`;
+}
+
+function renderFrame(frame) {
+  if (!frame) return '';
+  let h = `<div class="section-title">Frame</div><table>`;
+  h += `<tr><th>Kind</th><td>${esc(frame.kind)}</td></tr>`;
+  if (frame.checksum !== undefined)
+    h += `<tr><th>Checksum</th><td>0x${frame.checksum.toString(16).padStart(2,'0')} <span title="${frame.checksum_valid ? 'Checksum matches the computed value' : 'Frame data does not match the checksum/CRC — possible corruption or wrong key'}">${frame.checksum_valid ? tag('valid','ok') : tag('invalid','invalid')}</span></td></tr>`;
+  h += `</table>`;
+  return h;
+}
+
+function renderHeader(hdr) {
+  if (!hdr) return '';
+  let h = `<div class="section-title">Telegram Header</div><table>`;
+  const fields = [
+    ['Identification', hdr.identification],
+    ['Manufacturer', hdr.manufacturer],
+    ['Version', hdr.version],
+    ['Medium', hdr.medium],
+    ['Access', hdr.access_number],
+    ['Status', hdr.status],
+    ['Signature', hdr.signature],
+  ];
+  for (const [label, val] of fields) {
+    if (val !== undefined && val !== null)
+      h += `<tr><th>${label}</th><td>${esc(String(val))}</td></tr>`;
+  }
+  h += `</table>`;
+  return h;
+}
+
+function renderRecords(records) {
+  if (!records || records.length === 0) return '<p style="color:#888;font-size:0.85rem">No records</p>';
+  let h = `<div class="section-title">Data Records (${records.length})</div><table><thead><tr>
+    <th>#</th><th title="Value Information Field — describes what the data represents (e.g. energy, volume, temperature)">VIF</th><th title="Physical unit of the measured value (e.g. kWh, m³, °C)">Unit</th><th>Value</th><th title="Function type — instantaneous, maximum, minimum, or during error state">Function</th><th title="Storage number — distinguishes multiple registers of the same VIF type">Storage</th>
+  </tr></thead><tbody>`;
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i];
+    const val = r.value;
+    const valStr = val ? (val.value || '') : '';
+    h += `<tr>
+      <td>${i + 1}</td>
+      <td>${esc(r.vif_kind || '')}</td>
+      <td>${esc(r.unit_name || '')}${r.unit_symbol ? ' [' + esc(r.unit_symbol) + ']' : ''}</td>
+      <td>${esc(valStr)}</td>
+      <td>${esc(r.function || '')}</td>
+      <td>${r.storage_number !== undefined ? r.storage_number : ''}</td>
+    </tr>`;
+  }
+  h += `</tbody></table>`;
+  return h;
+}
+
+function renderCounters(counters) {
+  if (!counters || counters.length === 0) return '';
+  let h = `<div class="section-title">Counters</div><table><thead><tr><th>#</th><th>Value</th></tr></thead><tbody>`;
+  for (let i = 0; i < counters.length; i++) {
+    const c = counters[i];
+    h += `<tr><td>${i + 1}</td><td>${esc(c ? (c.value || '') : '')}</td></tr>`;
+  }
+  h += `</tbody></table>`;
+  return h;
+}
+
+function renderDiagnostics(diags) {
+  if (!diags || diags.length === 0) return '';
+  let h = `<div class="section-title">Diagnostics</div><ul class="diagnostics">`;
+  for (const d of diags)
+    h += `<li${d.severity === 'error' ? ' class="error"' : ''}>${esc(String(d.message || d))}</li>`;
+  h += `</ul>`;
+  return h;
+}
+
+function renderResult(json) {
+  let html = '';
+  html += renderDiagnostics(json.diagnostics);
+
+  if (json.ok) {
+    if (json.frame) html += renderFrame(json.frame);
+    if (json.telegram) {
+      const tg = json.telegram;
+      html += renderDiagnostics(tg.diagnostics);
+      if (tg.body) {
+        if (tg.kind === 'variable_data') {
+          html += renderHeader(tg.body.header);
+          html += renderRecords(tg.body.records);
+          if (tg.body.more_records_follow)
+            html += '<p style="color:#888;font-size:0.85rem">More records follow</p>';
+        } else if (tg.kind === 'fixed_data') {
+          html += renderHeader(tg.body.header);
+          html += renderCounters(tg.body.counters);
+          if (tg.body.undecoded_data)
+            html += `<div class="section-title">Undecoded Data</div><pre style="font-size:0.8rem">${esc(tg.body.undecoded_data)}</pre>`;
+        }
+      }
+    }
+  } else {
+    html += `<p style="color:#721c24">${esc(json.error || 'Decoding failed')}</p>`;
+  }
+
+  return html;
+}
+
+// ── App state ──────────────────────────────────────────────────────────────
+
+let engine = null;
+const hexInput = document.getElementById('hex-input');
+const decodeBtn = document.getElementById('decode-btn');
+const fileInput = document.getElementById('file-input');
+const errorSection = document.getElementById('error-section');
+const outputSection = document.getElementById('output-section');
+const resultsEl = document.getElementById('results');
+
+function showError(msg) {
+  errorSection.innerHTML = `<h2 style="color:#e76f51">Error</h2><p style="color:#721c24">${esc(msg)}</p>`;
+  errorSection.style.display = 'block';
+  outputSection.style.display = 'none';
+}
+
+function showResult(html) {
+  resultsEl.innerHTML = html;
+  outputSection.style.display = 'block';
+  errorSection.style.display = 'none';
+}
+
+// ── Initialization ─────────────────────────────────────────────────────────
+
+async function init() {
+  try {
+    engine = await Engine.load('gengo-engine.wasm');
+    const zipResp = await fetch('gengo/mbus.zip');
+    if (!zipResp.ok) throw new Error(`Failed to fetch bundle (HTTP ${zipResp.status})`);
+    const zipData = await zipResp.arrayBuffer();
+    engine.loadBundle('mbus', zipData);
+    const wrapper =
+      'mbus := import("mbus/mbus")\n' +
+      'pub func decode_to_json(hex_str string) string {\n' +
+      '  result := mbus.decode(hex_str)\n' +
+      '  return mbus.decode_result_to_json(result)\n' +
+      '}';
+    const runResult = engine.run(wrapper);
+    if (!runResult.ok) throw new Error(runResult.error);
+    decodeBtn.disabled = false;
+  } catch (err) {
+    showError(err.message || String(err));
+  }
+}
+
+// ── Decode ─────────────────────────────────────────────────────────────────
+
+function hexStrToBytes(s) {
+  s = s.replace(/\\s+/g, '').replace(/0x/gi, '').replace(/[^0-9a-fA-F]/g, '');
+  if (s.length === 0) return null;
+  if (s.length % 2 !== 0) return null;
+  const bytes = [];
+  for (let i = 0; i < s.length; i += 2)
+    bytes.push(parseInt(s.substring(i, i + 2), 16));
+  return bytes;
+}
+
+async function doDecode(hexStr) {
+  if (!engine) { showError('Engine not initialized'); return; }
+  try {
+    const result = engine.call('decode_to_json', hexStr);
+    if (!result.ok) { showError(result.error); return; }
+    let json;
+    try { json = JSON.parse(result.value); } catch {
+      showError('Failed to parse decoder output: ' + result.value);
+      return;
+    }
+    showResult(renderResult(json));
+  } catch (err) {
+    showError(err.message || String(err));
+  }
+}
+
+// ── Event handlers ─────────────────────────────────────────────────────────
+
+decodeBtn.addEventListener('click', () => {
+  const raw = hexInput.value.trim();
+  if (!raw) return;
+  const bytes = hexStrToBytes(raw);
+  if (!bytes) { showError('Invalid hex string'); return; }
+  doDecode(raw.replace(/\\s+/g, ''));
+});
+
+hexInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') decodeBtn.click();
+});
+
+fileInput.addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    const buf = new Uint8Array(ev.target.result);
+    const hex = Array.from(buf).map(b => b.toString(16).padStart(2, '0')).join('');
+    hexInput.value = hex;
+    doDecode(hex);
+  };
+  reader.readAsArrayBuffer(file);
+});
+
+// ── Start ──────────────────────────────────────────────────────────────────
+
+init();
+</script>
+</body>
+</html>
